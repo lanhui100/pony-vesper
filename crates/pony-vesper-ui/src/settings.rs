@@ -209,6 +209,7 @@ mod tests {
                 args: vec!["-la".into()],
             }),
             actual_cost_micros: Some(10_000),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -295,6 +296,7 @@ mod tests {
             assistant_reply: "Here is key sk-ant-verysecret1234567890".into(),
             proposed_action: None,
             actual_cost_micros: Some(1_000),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -380,6 +382,7 @@ mod tests {
             assistant_reply: "ok".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -432,6 +435,7 @@ mod tests {
             assistant_reply: "Reply with secret sk-or-leak999888777666".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,

@@ -4,7 +4,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use pony_vesper_core::{AgentEngine, AgentState, CoreError, HudSnapshot, LlmProviderKind};
+use pony_vesper_core::{
+    AgentEngine, AgentProgressEvent, AgentState, CoreError, GuideAnnotation, HudSnapshot,
+    LlmProviderKind,
+};
 use pony_vesper_platform::{OverlayWindowExt, PlatformError, TrayAdapter, TrayStatus};
 use pony_vesper_safety::{
     ApprovalChannel, DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, Redacted, TriggerSource,
@@ -107,6 +110,9 @@ pub struct HudViewModel {
     pub cost_display: String,
     pub undo_depth: usize,
     pub pending_confirmation: Option<ConfirmationCardModel>,
+    pub step_status: String,
+    pub has_paused_goal: bool,
+    pub active_annotations: Vec<GuideAnnotation>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +127,9 @@ pub enum HudCommand {
     ClearHistory,
     OpenSettings,
     CloseSettings,
+    ResumePaused,
+    SteerGoal(String),
+    ClearAnnotations,
     ApplySettings {
         draft: SettingsDraft,
         new_api_key: Option<Redacted<String>>,
@@ -135,6 +144,7 @@ pub struct UiController {
     tray: Arc<dyn TrayAdapter>,
     overlay_canvas: OverlayCanvasModel,
     voice_status_redacted: String,
+    step_status: String,
     settings_open: bool,
     settings: SettingsViewModel,
     chat_history: Vec<ChatEntry>,
@@ -165,6 +175,7 @@ impl UiController {
             tray,
             overlay_canvas: OverlayCanvasModel::new(),
             voice_status_redacted: "Voice Idle".into(),
+            step_status: String::new(),
             settings_open: false,
             settings,
             chat_history: Vec::new(),
@@ -262,6 +273,127 @@ impl UiController {
             let _ = self.engine.handle_partial_transcript(&preview);
         }
         self.refresh(now_utc_secs)
+    }
+
+    /// Returns a cloned `Arc<AgentEngine>` so callers can run multi-step planning off-lock.
+    pub fn engine_arc(&self) -> Arc<AgentEngine> {
+        Arc::clone(&self.engine)
+    }
+
+    /// Prepares a finalized voice transcript under lock and returns `(command, source)` for
+    /// non-blocking multi-step execution off the `UiController` mutex.
+    pub fn prepare_voice_final(
+        &mut self,
+        raw_final: &str,
+        now_utc_secs: u64,
+    ) -> Option<(String, TriggerSource)> {
+        match self.voice.on_final_transcript(raw_final, now_utc_secs) {
+            VoiceAction::DispatchCommand { command, source } => {
+                self.push_chat(ChatRole::User, &command);
+                self.step_status = "Planning...".to_string();
+                Some((command, source))
+            }
+            VoiceAction::WakeOnly | VoiceAction::Ignored | VoiceAction::PreviewOnly(_) => None,
+        }
+    }
+
+    /// Prepares a text command under lock for non-blocking multi-step execution.
+    pub fn prepare_text_command(&mut self, text: &str) -> Result<(String, TriggerSource), UiError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::EmptyInput);
+        }
+        self.push_chat(ChatRole::User, trimmed);
+        self.step_status = "Planning...".to_string();
+        Ok((trimmed.to_string(), TriggerSource::TextUi))
+    }
+
+    /// Updates live HUD step status and chat from background `AgentProgressEvent` notifications.
+    pub fn apply_multistep_progress(&mut self, event: &AgentProgressEvent) {
+        match event {
+            AgentProgressEvent::StepStarted {
+                step,
+                max_steps,
+                window_title,
+            } => {
+                self.step_status = if window_title.is_empty() {
+                    format!("Step {step}/{max_steps}: observing screen...")
+                } else {
+                    format!("Step {step}/{max_steps}: {window_title}")
+                };
+            }
+            AgentProgressEvent::VisionCaptured {
+                step,
+                width,
+                height,
+                ..
+            } => {
+                self.step_status = format!("Step {step}: analyzing {width}x{height} screen...");
+            }
+            AgentProgressEvent::PlanReceived {
+                step,
+                reply,
+                action_count,
+                ..
+            } => {
+                self.step_status = format!("Step {step}: {action_count} action(s)");
+                if !reply.is_empty() {
+                    self.push_chat(ChatRole::Assistant, reply);
+                }
+            }
+            AgentProgressEvent::ActionExecuted { step, action_kind } => {
+                self.step_status = format!("Step {step}: ran {action_kind}");
+            }
+            AgentProgressEvent::AnnotationsUpdated(anns) => {
+                self.step_status = format!("Showing {} screen annotation(s)", anns.len());
+            }
+            AgentProgressEvent::Paused { reason, step } => {
+                self.step_status = format!("Paused at step {step}: {reason}");
+            }
+            AgentProgressEvent::NeedsConfirmation(_) => {
+                self.step_status = "Waiting for confirmation...".to_string();
+            }
+            AgentProgressEvent::Completed { steps_executed, .. } => {
+                self.step_status = if *steps_executed > 0 {
+                    format!("Done ({steps_executed} action(s))")
+                } else {
+                    String::new()
+                };
+            }
+            AgentProgressEvent::Failed { reason } => {
+                self.step_status = format!("Failed: {reason}");
+            }
+        }
+    }
+
+    /// Finalizes a background multi-step execution result, speaking reply via TTS if requested.
+    pub fn finish_multistep_result(
+        &mut self,
+        result: Result<HudSnapshot, CoreError>,
+        speak_reply: bool,
+        now_utc_secs: u64,
+    ) {
+        match result {
+            Ok(snap) => {
+                if speak_reply && !snap.last_reply.is_empty() {
+                    let safe_reply = self.engine.privacy_shield().redact_text(&snap.last_reply);
+                    if let Err(err) = self.tts.speak(&safe_reply) {
+                        self.diagnostics.emit(
+                            DiagLevel::Warn,
+                            "pony-vesper-ui",
+                            &format!("TTS speak failed: {err}"),
+                        );
+                    }
+                }
+                self.sync_tray_and_overlay(&snap);
+            }
+            Err(err) => {
+                let msg = self.engine.privacy_shield().redact_text(&err.to_string());
+                self.step_status = format!("Error: {msg}");
+                self.report_error("pony-vesper-core", &msg);
+                self.sync_best_effort(now_utc_secs);
+            }
+        }
     }
 
     /// Feeds a finalized voice transcript through `VoiceController` -> `AgentEngine`.
@@ -407,6 +539,19 @@ impl UiController {
                 self.settings_open = false;
                 self.refresh(now_utc_secs)
             }
+            HudCommand::ResumePaused => {
+                let _ = self.engine.resume_paused_goal(now_utc_secs, |_| {});
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::SteerGoal(msg) => {
+                self.engine.steer_active_goal(&msg);
+                self.push_chat(ChatRole::User, &msg);
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ClearAnnotations => {
+                self.engine.clear_annotations();
+                self.refresh(now_utc_secs)
+            }
             HudCommand::ApplySettings { draft, new_api_key } => {
                 let mut current_cfg = self.engine.provider_config()?;
                 let next_api_key = match new_api_key {
@@ -534,6 +679,9 @@ impl UiController {
             ),
             undo_depth: snap.undo_depth,
             pending_confirmation,
+            step_status: self.step_status.clone(),
+            has_paused_goal: self.engine.has_paused_goal(),
+            active_annotations: self.engine.active_annotations(),
         }
     }
 }

@@ -393,6 +393,7 @@ mod tests {
             assistant_reply: "ok".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = AgentEngine::new(
             gate,

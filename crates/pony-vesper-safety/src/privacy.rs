@@ -122,6 +122,7 @@ pub struct PrivacyShield {
     excluded_process_names: Vec<String>,
     excluded_bundle_ids: Vec<String>,
     excluded_window_classes: Vec<String>,
+    excluded_domains: Vec<String>,
     env_whitelist: Vec<String>,
 }
 
@@ -152,6 +153,25 @@ impl Default for PrivacyShield {
                 "bitwarden".into(),
                 "keepassxc".into(),
                 "seahorse".into(),
+            ],
+            excluded_domains: vec![
+                "1password.com".into(),
+                "bitwarden.com".into(),
+                "lastpass.com".into(),
+                "dashlane.com".into(),
+                "paypal.com".into(),
+                "stripe.com".into(),
+                "chase.com".into(),
+                "bankofamerica.com".into(),
+                "wellsfargo.com".into(),
+                "citi.com".into(),
+                "icbc.com.cn".into(),
+                "ccb.com".into(),
+                "boc.cn".into(),
+                "abchina.com".into(),
+                "cmbchina.com".into(),
+                "alipay.com".into(),
+                "pay.weixin.qq.com".into(),
             ],
             env_whitelist: vec![
                 "PATH".into(),
@@ -230,6 +250,43 @@ impl PrivacyShield {
             }
         }
 
+        Ok(())
+    }
+
+    /// Add a custom browser domain to the fail-closed privacy exclusion list.
+    pub fn exclude_domain(&mut self, domain: impl Into<String>) {
+        let normalized = domain
+            .into()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !normalized.is_empty() && !self.excluded_domains.contains(&normalized) {
+            self.excluded_domains.push(normalized);
+        }
+    }
+
+    /// Returns true if `domain` matches an excluded banking, payment, or password-manager domain
+    /// (exact match or strict subdomain suffix match).
+    pub fn is_sensitive_domain(&self, domain: &str) -> bool {
+        let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() {
+            return false;
+        }
+        self.excluded_domains
+            .iter()
+            .any(|blocked| d == *blocked || d.ends_with(&format!(".{blocked}")))
+    }
+
+    /// Fail-closed check for an active browser domain (blocks capture & LLM upload on
+    /// banking, payment, or password-manager tabs).
+    pub fn check_domain_allowed(&self, domain: Option<&str>) -> Result<(), PrivacyError> {
+        if let Some(d) = domain {
+            if self.is_sensitive_domain(d) {
+                return Err(PrivacyError::ExcludedSensitiveProcess {
+                    reason: format!("sensitive browser domain '{d}'"),
+                });
+            }
+        }
         Ok(())
     }
 

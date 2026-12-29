@@ -226,6 +226,7 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
             assistant_reply: "Ready (offline mock transport)".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
 
     Ok(Arc::new(AgentEngine::new_with_shared_config(
@@ -406,6 +407,7 @@ fn spawn_voice_capture_worker(
             );
             let mut frame = vec![0i16; CAPTURE_FRAME_SAMPLES];
 
+            let worker_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
             while !shutdown.is_cancelled() {
                 let is_muted = controller
                     .lock()
@@ -433,14 +435,54 @@ fn spawn_voice_capture_worker(
 
                 match acc.push_frame(&frame[..n], &asr) {
                     Ok(Some(VoiceCaptureEvent::Partial(text))) => {
-                        if let Ok(mut ctrl) = controller.lock() {
+                        let engine_opt = controller.lock().ok().map(|mut ctrl| {
                             let _ = ctrl.on_voice_partial(&text, now_utc_secs());
+                            ctrl.engine_arc()
+                        });
+                        if let Some(engine) = engine_opt {
+                            if !worker_busy.load(std::sync::atomic::Ordering::Acquire) {
+                                let _ = engine.try_early_start_partial(
+                                    &text,
+                                    pony_vesper_safety::TriggerSource::Voice,
+                                    now_utc_secs(),
+                                );
+                            }
                         }
                     }
                     Ok(Some(VoiceCaptureEvent::Final(text))) => {
-                        if let Ok(mut ctrl) = controller.lock() {
-                            if let Err(err) = ctrl.on_voice_final(&text, now_utc_secs()) {
-                                ctrl.report_error("pony-vesper-voice", &err.to_string());
+                        let now = now_utc_secs();
+                        let prepared = controller.lock().ok().and_then(|mut ctrl| {
+                            let engine = ctrl.engine_arc();
+                            ctrl.prepare_voice_final(&text, now)
+                                .map(|(cmd, src)| (engine, cmd, src))
+                        });
+                        if let Some((engine, cmd, src)) = prepared {
+                            if worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                engine.steer_active_goal(&cmd);
+                            } else {
+                                let ctrl_bg = Arc::clone(&controller);
+                                let busy_bg = Arc::clone(&worker_busy);
+                                let _ = std::thread::Builder::new()
+                                    .name("vesper-voice-agent".into())
+                                    .spawn(move || {
+                                        let ctrl_prog = Arc::clone(&ctrl_bg);
+                                        let res = engine.run_multistep_goal(
+                                            &cmd,
+                                            src,
+                                            now,
+                                            pony_vesper_core::DEFAULT_MAX_MULTISTEP_TURNS,
+                                            50_000,
+                                            move |ev| {
+                                                if let Ok(mut c) = ctrl_prog.lock() {
+                                                    c.apply_multistep_progress(&ev);
+                                                }
+                                            },
+                                        );
+                                        if let Ok(mut c) = ctrl_bg.lock() {
+                                            c.finish_multistep_result(res, true, now_utc_secs());
+                                        }
+                                        busy_bg.store(false, std::sync::atomic::Ordering::Release);
+                                    });
                             }
                         }
                     }

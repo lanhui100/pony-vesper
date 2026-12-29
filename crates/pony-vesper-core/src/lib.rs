@@ -9,18 +9,24 @@ pub(crate) mod router;
 pub(crate) mod secrets;
 pub(crate) mod state_machine;
 pub(crate) mod update;
+pub(crate) mod vision;
 
-pub use agent::{AgentEngine, CoreError, ExecutionOutcome, HudSnapshot};
+pub use agent::{
+    AgentEngine, AgentProgressEvent, CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
+    DEFAULT_MAX_MULTISTEP_TURNS, MAX_MULTISTEP_TURNS,
+};
 pub use cost::{CostError, CostGuard, CostReservation, CostSnapshot};
 pub use http_transport::{
-    encode_wire_request, parse_assistant_reply_text, validate_http_response, HttpLlmTransport,
-    HttpTransportConfig, RawHttpExecutor, WireHttpRequest, WireHttpResponse,
+    encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
+    post_json_with_transient_retry, validate_http_response, HttpLlmTransport, HttpTransportConfig,
+    RawHttpExecutor, WireHttpRequest, WireHttpResponse,
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
 pub use llm::{
-    build_plan_request, is_zdr_verified_endpoint, truncate_utf8_safe, LlmError, LlmPlanRequest,
-    LlmPlanResponse, LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig,
-    ZdrRoutingPolicy,
+    build_multimodal_plan_request, build_plan_request, is_zdr_verified_endpoint,
+    truncate_utf8_safe, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse,
+    LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig, StepHistoryEntry,
+    ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
 };
 pub use router::{
     FastPathCommand, FastPathPreview, FastPathRouter, UndoEntry, UndoError, UndoStack,
@@ -33,6 +39,12 @@ pub use update::{
     verify_artifact_sha256, UpdateAsset, UpdateError, UpdateHttp, UpdateManifest, UpdateReceipt,
     MAX_MANIFEST_BYTES, PLATFORM_WINDOWS_X86_64, UPDATE_ENDPOINTS, UPDATE_ENDPOINT_GITHUB,
     UPDATE_ENDPOINT_MIRROR,
+};
+pub use vision::{
+    base64_encode, compute_frame_dhash, crop_closeup_rgba, dhash_distance, downscale_to_rgb24,
+    encode_png_rgb24, encode_screenshot_for_llm, screen_changed, EncodedVisionFrame,
+    ResolutionMode, VisionError, DEFAULT_SCREEN_CHANGE_THRESHOLD, DETAIL_MAX_EDGE,
+    MAX_ENCODED_PNG_BYTES, ROUTINE_MAX_EDGE,
 };
 
 #[cfg(test)]
@@ -184,6 +196,7 @@ mod tests {
             proposed_action: None,
             assistant_reply: "should never run".into(),
             actual_cost_micros: Some(100),
+            ..Default::default()
         }));
 
         let engine = AgentEngine::new(gate, privacy, driver, cost.clone(), cfg, transport);
@@ -294,6 +307,7 @@ mod tests {
             }),
             assistant_reply: "Ready to click".into(),
             actual_cost_micros: Some(50),
+            ..Default::default()
         }));
 
         let engine = AgentEngine::new(gate, privacy, driver.clone(), cost, cfg, transport);
@@ -346,6 +360,7 @@ mod tests {
                         }),
                         assistant_reply: "recovered".into(),
                         actual_cost_micros: Some(10),
+                        ..Default::default()
                     })
                 }
             }
@@ -400,5 +415,119 @@ mod tests {
             }
             other => panic!("expected ZdrEndpointRejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multistep_orchestrator_runs_loop_supports_steering_and_early_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TwoStepTransport {
+            calls: AtomicUsize,
+            saw_steering: std::sync::Mutex<bool>,
+        }
+        impl LlmTransport for TwoStepTransport {
+            fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if req.user_goal.contains("use dark mode") {
+                    *self.saw_steering.lock().unwrap() = true;
+                }
+                if n == 0 {
+                    Ok(LlmPlanResponse {
+                        proposed_action: Some(Action::Scroll {
+                            delta_x: 0,
+                            delta_y: -3,
+                        }),
+                        proposed_actions: vec![Action::Scroll {
+                            delta_x: 0,
+                            delta_y: -3,
+                        }],
+                        annotations: vec![GuideAnnotation {
+                            kind: AnnotationKind::HighlightBox,
+                            x: 100,
+                            y: 200,
+                            width: 80,
+                            height: 40,
+                            label: "Next".into(),
+                            color_hex: 0x3b82f6,
+                        }],
+                        done: false,
+                        assistant_reply: "Scrolling down first".into(),
+                        actual_cost_micros: Some(1_000),
+                    })
+                } else {
+                    Ok(LlmPlanResponse {
+                        proposed_action: None,
+                        proposed_actions: Vec::new(),
+                        annotations: Vec::new(),
+                        done: true,
+                        assistant_reply: "All done".into(),
+                        actual_cost_micros: Some(1_000),
+                    })
+                }
+            }
+        }
+
+        let transport = Arc::new(TwoStepTransport {
+            calls: AtomicUsize::new(0),
+            saw_steering: std::sync::Mutex::new(false),
+        });
+        let driver = Arc::new(MockPlatformDriver::new());
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s1", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver,
+            Arc::new(CostGuard::new(100_000, 1_000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport.clone(),
+        );
+
+        // Early Start on partial voice prefix
+        let launched = engine
+            .try_early_start_partial(
+                "open notepad and write hello",
+                TriggerSource::VoiceFinal,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(launched.as_deref(), Some("notepad"));
+        // Duplicate partial must not re-launch
+        let dup = engine
+            .try_early_start_partial(
+                "open notepad and write hello world",
+                TriggerSource::VoiceFinal,
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(dup, None);
+
+        // Multi-step goal with mid-task steering injected on step 1
+        let mut events = Vec::new();
+        let snap = engine
+            .run_multistep_goal(
+                "scroll and inspect",
+                TriggerSource::TextUi,
+                1_002,
+                4,
+                5_000,
+                |ev| {
+                    if matches!(ev, AgentProgressEvent::ActionExecuted { step: 1, .. }) {
+                        engine.steer_active_goal("use dark mode");
+                    }
+                    events.push(ev);
+                },
+            )
+            .unwrap();
+
+        assert_eq!(snap.last_reply, "All done");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        assert!(*transport.saw_steering.lock().unwrap());
+        assert_eq!(engine.active_annotations().len(), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentProgressEvent::Completed {
+                steps_executed: 1,
+                ..
+            }
+        )));
     }
 }

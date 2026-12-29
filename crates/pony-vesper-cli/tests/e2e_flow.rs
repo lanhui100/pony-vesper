@@ -42,6 +42,7 @@ fn make_e2e_engine(
         assistant_reply: "Prepared action for user review".into(),
         proposed_action,
         actual_cost_micros: Some(12_500),
+        ..Default::default()
     }));
     let cfg = ProviderConfig {
         kind: LlmProviderKind::OpenRouter,

@@ -920,6 +920,7 @@ mod tests {
             assistant_reply: "planned reply".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
