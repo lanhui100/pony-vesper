@@ -4,7 +4,7 @@ Embeddable facade library (`pony_vesper_cli`) and thin `pony-vesper` binary.
 
 ## Config
 
-- Features: `default = ["cli"]`; `cli` builds the binary; `gpui-native` forwards to `pony-vesper-ui`; `os-native` forwards to `pony-vesper-platform`.
+- Features: `default = ["cli"]`; `cli` builds the binary; `gpui-native` forwards to `pony-vesper-ui`; `os-native` forwards to `pony-vesper-platform`; `self-update` adds the `ureq` HTTPS transport for `--check-update` (optional, default build stays pure `std`).
 - Binary requires feature `cli`; library builds with `--no-default-features`.
 
 ## Semantics
@@ -15,5 +15,6 @@ Embeddable facade library (`pony_vesper_cli`) and thin `pony-vesper` binary.
 
 ## Limitations
 
-- Modes are limited to MCP stdio server and native HUD; no daemon or remote-control socket.
+- Modes: MCP stdio server, native HUD, and `--check-update` (needs `self-update` feature; prints one JSON line: `up-to-date` or `available` with url/sha256/size/source).
+- Modes are limited to MCP stdio server, native HUD and update check; no daemon or remote-control socket.
 - `run_hud` needs `gpui-native` to render; without it the pure-`std` controller runs headless.

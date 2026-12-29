@@ -8,6 +8,7 @@ pub(crate) mod llm;
 pub(crate) mod router;
 pub(crate) mod secrets;
 pub(crate) mod state_machine;
+pub(crate) mod update;
 
 pub use agent::{AgentEngine, CoreError, ExecutionOutcome, HudSnapshot};
 pub use cost::{CostError, CostGuard, CostReservation, CostSnapshot};
@@ -27,6 +28,12 @@ pub use router::{
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
+pub use update::{
+    check_for_update, compare_versions, current_update_platform, parse_manifest, parse_version,
+    verify_artifact_sha256, UpdateAsset, UpdateError, UpdateHttp, UpdateManifest, UpdateReceipt,
+    MAX_MANIFEST_BYTES, PLATFORM_WINDOWS_X86_64, UPDATE_ENDPOINTS, UPDATE_ENDPOINT_GITHUB,
+    UPDATE_ENDPOINT_MIRROR,
+};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]

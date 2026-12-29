@@ -21,6 +21,12 @@ pony-vesper-safety
 - **Strict ZDR Enforcement**: `is_zdr_verified_endpoint` validates HTTPS scheme, exact allowlisted hosts/paths, port 443, and rejects `@` userinfo, `..`/`%2e`/`%2f`/`%5c` traversal, external plaintext `http://`, and redirects (`follow_redirects: false` + 3xx rejection).
 - **Pure-`std` Hardened MCP Server**: `pony-vesper --mcp` runs with `has_interactive_ui = false`, MCP `2024-11-05` `inputSchema`, bounded 1 MiB frames (`fill_buf`/`consume` newline sync), max JSON depth 32, duplicate-key rejection, self-approval rejection (`-32004`), and pure JSONL `stdout`.
 
+## Release and Update Check
+
+- Release artifacts are built from `vX.Y.Z` tags by `.github/workflows/release.yml` (Windows x64 only): `pony-vesper_<version>_x64.zip` + `.sha256` + `latest.json`.
+- Distribution is **MinIO first, GitHub Releases fallback**: the manifest is mirrored to `https://s3.ponyjob.top/pony-vesper/latest.json` and the client tries that endpoint before `https://github.com/lanhui100/pony-vesper/releases/latest/download/latest.json`.
+- Check for updates: `pony-vesper --check-update` (build with `--features self-update`; prints one JSON line). Default builds stay pure `std` with zero external crates.
+
 ## Toolchain Requirements (MSRV)
 - **Offline Pure-`std` Workspace (`default` features)**: `rustc >= 1.91` (zero external crates, zero GPU required).
 - **Desktop Native HUD (`gpui-native,os-native`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.

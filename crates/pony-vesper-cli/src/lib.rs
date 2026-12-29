@@ -8,6 +8,9 @@
 //! - Zero `std::env` reads, zero global logging/runtime initialization, zero `process::exit`,
 //!   and zero direct `stdout`/`stderr` writes.
 
+#[cfg(feature = "self-update")]
+pub mod self_update;
+
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
@@ -85,6 +88,8 @@ pub enum AppError {
     Cost(CostError),
     Ui(UiError),
     Io(io::Error),
+    #[cfg(feature = "self-update")]
+    Update(pony_vesper_core::UpdateError),
     #[cfg(feature = "cli")]
     InvalidArgs(String),
 }
@@ -95,6 +100,8 @@ impl fmt::Display for AppError {
             Self::Cost(e) => write!(f, "cost guard error: {e}"),
             Self::Ui(e) => write!(f, "HUD controller error: {e}"),
             Self::Io(e) => write!(f, "stdio I/O error: {e}"),
+            #[cfg(feature = "self-update")]
+            Self::Update(e) => write!(f, "update check error: {e}"),
             #[cfg(feature = "cli")]
             Self::InvalidArgs(msg) => write!(f, "{msg}"),
         }
@@ -107,6 +114,8 @@ impl std::error::Error for AppError {
             Self::Cost(e) => Some(e),
             Self::Ui(e) => Some(e),
             Self::Io(e) => Some(e),
+            #[cfg(feature = "self-update")]
+            Self::Update(e) => Some(e),
             #[cfg(feature = "cli")]
             Self::InvalidArgs(_) => None,
         }
@@ -122,6 +131,13 @@ impl From<CostError> for AppError {
 impl From<UiError> for AppError {
     fn from(e: UiError) -> Self {
         Self::Ui(e)
+    }
+}
+
+#[cfg(feature = "self-update")]
+impl From<pony_vesper_core::UpdateError> for AppError {
+    fn from(e: pony_vesper_core::UpdateError) -> Self {
+        Self::Update(e)
     }
 }
 
@@ -245,6 +261,7 @@ pub enum CliMode {
     Mcp,
     Help,
     Version,
+    CheckUpdate,
 }
 
 /// Pure argument parser (never touches `std::env::args()`; isolated behind `feature = "cli"`).
@@ -270,6 +287,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliMode, Ap
         }
         Some("--help" | "-h") => Ok(CliMode::Help),
         Some("--version" | "-V") => Ok(CliMode::Version),
+        Some("--check-update") => Ok(CliMode::CheckUpdate),
         Some(other) => Err(AppError::InvalidArgs(format!("unknown option: {other}"))),
     }
 }
@@ -306,10 +324,26 @@ where
             );
             Ok(())
         }
+        CliMode::CheckUpdate => {
+            #[cfg(feature = "self-update")]
+            {
+                let receipt = self_update::check_now(env!("CARGO_PKG_VERSION"))?;
+                writeln!(stdout, "{}", self_update::receipt_to_json(&receipt))?;
+                Ok(())
+            }
+            #[cfg(not(feature = "self-update"))]
+            {
+                let _ = &mut stdout;
+                Err(AppError::InvalidArgs(
+                    "--check-update 需要以 --features self-update 构建（默认构建保持纯 std 零外部依赖）"
+                        .into(),
+                ))
+            }
+        }
         CliMode::Help => {
             writeln!(
                 stdout,
-                "pony-vesper {} - Usage: pony-vesper [--hud | --mcp | --help | --version]",
+                "pony-vesper {} - Usage: pony-vesper [--hud | --mcp | --check-update | --help | --version]",
                 env!("CARGO_PKG_VERSION")
             )?;
             Ok(())

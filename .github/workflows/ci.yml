@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,6 +20,7 @@ jobs:
   pure-std-workspace:
     name: Pure-std Workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -20,23 +29,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
       - name: Run full workspace unit & E2E tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Run Clippy with -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Verify embeddable library build (--no-default-features)
-        run: cargo check -p pony-vesper-cli --lib --no-default-features
+        run: cargo check -p pony-vesper-cli --lib --no-default-features --locked
       - name: Smoke-test headless MCP stdio JSONL purity
         shell: bash
         run: |
-          out=$(printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | cargo run -q --bin pony-vesper -- --mcp)
+          out=$(printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | cargo run -q --locked --bin pony-vesper -- --mcp)
           echo "MCP stdout: $out"
           test "$out" = '{"id":1,"jsonrpc":"2.0","result":{}}'
+
+  msrv:
+    name: MSRV (1.91.1) Pure-std Build & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Declared MSRV in Cargo.toml is rust-version = 1.91; test the exact floor so the
+      # claim stays honest and no accidental newer-API dependency sneaks into default features.
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests on the declared MSRV
+        run: cargo test --workspace --locked
 
   desktop-gpui-native-check:
     name: Desktop GPUI 0.3.0 Native Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,13 +72,42 @@ jobs:
       - uses: actions/checkout@v4
       # GPUI 0.3.0 transitive dependency `oo7` requires rustc >= 1.95
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install Linux Wayland/X11/Vulkan dev libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
       - name: Check GPUI 0.3.0 + OS native features on pony-vesper-cli
-        run: cargo check -p pony-vesper-cli --features gpui-native,os-native
+        run: cargo check -p pony-vesper-cli --features gpui-native,os-native --locked
+
+  lint-workflows-and-scripts:
+    name: Workflow & gate script lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version sync (Cargo.toml workspace == Cargo.lock packages)
+        run: node scripts/check-version-sync.mjs
+      - name: Install actionlint (pinned + checksum verified)
+        env:
+          ACTIONLINT_VERSION: '1.7.7'
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          base="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -fsSL -o "/tmp/${archive}" "${base}/${archive}"
+          curl -fsSL -o /tmp/actionlint_checksums.txt "${base}/actionlint_${ACTIONLINT_VERSION}_checksums.txt"
+          (cd /tmp && grep -E "[[:space:]]${archive}\$" actionlint_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/${archive}" -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+      - name: Run actionlint on all workflows
+        run: actionlint -color
+      - name: Run shellcheck on hooks, gates and scripts
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then sudo apt-get update && sudo apt-get install -y shellcheck; fi
+          shellcheck -S warning .githooks/pre-commit .githooks/pre-push .meta/gates/*.sh
 
   governance:
     name: ponygo governance gate
@@ -60,3 +116,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash .meta/gates/ci-verify.sh
+      - name: Scratch boundary hygiene gate
+        run: bash .meta/gates/scratch-hygiene.sh && bash .meta/gates/scratch-hygiene.spec.sh

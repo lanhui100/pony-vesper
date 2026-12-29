@@ -20,6 +20,8 @@ default = ["cli"]
 cli = []
 gpui-native = ["pony-vesper-ui/gpui-native"]
 os-native = ["pony-vesper-platform/os-native"]
+# 自动检查更新：HTTPS 抓取 latest.json（唯一引入外部 crate 的可选面，默认构建仍纯 std）。
+self-update = ["dep:ureq"]
 
 [dependencies]
 pony-vesper-safety.workspace = true
@@ -28,6 +30,8 @@ pony-vesper-core.workspace = true
 pony-vesper-voice.workspace = true
 pony-vesper-mcp.workspace = true
 pony-vesper-ui.workspace = true
+
+ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,345 @@
+name: Release
+
+# Windows x64 发版。产物 = pony-vesper.exe(含 GPUI HUD + self-update) zip + latest.json。
+# 分发主镜像 = MinIO（preflight 硬要求 MINIO secrets），GitHub Release = 兜底通道；
+# 客户端按 UPDATE_ENDPOINTS 顺序先拉镜像 latest.json，失败才回退 GitHub。
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要重放的既有 tag（如 v0.1.0，必须已存在于 origin）"
+        required: true
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PONY_RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  PONY_MINIO_ENDPOINT: https://s3.ponyjob.top
+  PONY_MINIO_BUCKET: pony-vesper
+  PONY_MINIO_URL_PREFIX: https://s3.ponyjob.top/pony-vesper/
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Assert tag format and existence
+        run: |
+          set -euo pipefail
+          tag="${PONY_RELEASE_TAG}"
+          if ! printf '%s' "$tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag '$tag' 不是合法的 vX.Y.Z"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if ! git ls-remote --tags --exit-code origin "refs/tags/$tag" >/dev/null; then
+              echo "::error::dispatch 输入 tag '$tag' 在 origin 上不存在"
+              exit 1
+            fi
+          fi
+          echo "tag verified: $tag"
+
+      - name: Assert tagged commit is on origin/main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main --quiet
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::tag ${PONY_RELEASE_TAG} 不在 origin/main 历史上，拒绝发布"
+            exit 1
+          fi
+
+      - name: Resolve version and assert sync
+        id: meta
+        run: |
+          set -euo pipefail
+          node scripts/check-version-sync.mjs --tag "${PONY_RELEASE_TAG}"
+          echo "version=${PONY_RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Assert mirror secrets present (MinIO is the primary channel)
+        env:
+          MINIO_S3_ACCESS_KEY: ${{ secrets.MINIO_S3_ACCESS_KEY }}
+          MINIO_S3_SECRET_KEY: ${{ secrets.MINIO_S3_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$MINIO_S3_ACCESS_KEY" ] || { echo "::error::缺 MINIO_S3_ACCESS_KEY"; exit 1; }
+          [ -n "$MINIO_S3_SECRET_KEY" ] || { echo "::error::缺 MINIO_S3_SECRET_KEY"; exit 1; }
+          echo "mirror secrets verified"
+
+      - name: Assert tag has no published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${PONY_RELEASE_TAG}"
+          resp="$(mktemp)"
+          gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" 2>/dev/null | tr -d '\r' > "$resp" || true
+          status="$(awk 'NR == 1 { print $2 }' "$resp")"
+          body="$(sed '1,/^$/d' "$resp")"
+          case "$status" in
+            404) echo "no existing release for $tag" ;;
+            200)
+              draft="$(printf '%s' "$body" | jq -r '.draft')"
+              if [ "$draft" != "true" ]; then
+                echo "::error::release $tag 已公开（draft=$draft）；拒绝覆盖已发布版本"
+                exit 1
+              fi
+              echo "draft release for $tag may be reused"
+              ;;
+            *)
+              echo "::error::unexpected GitHub API status '${status:-none}'"
+              cat "$resp" || true
+              exit 1
+              ;;
+          esac
+
+      - name: Assert target version advances over latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${PONY_RELEASE_TAG}"
+          resp="$(mktemp)"
+          gh api --include "repos/${GITHUB_REPOSITORY}/releases/latest" 2>/dev/null | tr -d '\r' > "$resp" || true
+          status="$(awk 'NR == 1 { print $2 }' "$resp")"
+          body="$(sed '1,/^$/d' "$resp")"
+          if [ "$status" = "404" ]; then
+            echo "no published latest release yet; $tag may be the first release"
+            exit 0
+          fi
+          if [ "$status" != "200" ]; then
+            echo "::error::unexpected GitHub API status '${status:-none}' while checking latest release"
+            cat "$resp" || true
+            exit 1
+          fi
+          latest_tag="$(printf '%s' "$body" | jq -r '.tag_name // empty')"
+          if ! printf '%s' "$latest_tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::latest release tag_name '${latest_tag:-none}' 非法；拒绝发布 $tag"
+            exit 1
+          fi
+          if [ "$tag" = "$latest_tag" ]; then
+            echo "::error::目标 tag $tag 等于当前 latest $latest_tag；拒绝重发"
+            exit 1
+          fi
+          oldest="$(printf '%s\n%s\n' "$tag" "$latest_tag" | sort -V | head -n 1)"
+          if [ "$oldest" != "$latest_tag" ]; then
+            echo "::error::目标 tag $tag 低于当前 latest $latest_tag；拒绝回退"
+            exit 1
+          fi
+          echo "version advances: latest=${latest_tag} -> target=${tag}"
+
+  build-windows:
+    name: Build Windows x64
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (GPUI HUD + self-update)
+        run: cargo build --release --locked -p pony-vesper-cli --features gpui-native,os-native,self-update
+
+      - name: Smoke-test built binary version
+        shell: pwsh
+        run: |
+          $expected = "${{ needs.preflight.outputs.version }}"
+          $actual = & .\target\release\pony-vesper.exe --version
+          Write-Host "version output: $actual"
+          if ($actual -ne "pony-vesper $expected") {
+            throw "version mismatch: expected 'pony-vesper $expected', got '$actual'"
+          }
+
+      - name: Package zip + sha256 + latest.json
+        shell: pwsh
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ env.PONY_RELEASE_TAG }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $asset = "pony-vesper_${env:VER}_x64.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path target\release\pony-vesper.exe, README.md -DestinationPath "dist\$asset" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist\$asset").Hash.ToLower()
+          $size = (Get-Item "dist\$asset").Length
+          "$hash  $asset" | Set-Content -NoNewline -Encoding ascii "dist\$asset.sha256"
+          $genUrl = "https://github.com/${{ github.repository }}/releases/download/${env:TAG}/$asset"
+          $manifest = [ordered]@{
+            version = $env:VER
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{ "windows-x86_64" = [ordered]@{ url = $genUrl; sha256 = $hash; size = $size } }
+          }
+          ($manifest | ConvertTo-Json -Depth 6 -Compress) | Set-Content -NoNewline -Encoding utf8 dist\latest.json
+          Write-Host "asset=$asset sha256=$hash size=$size"
+
+      - name: Upload assets to draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ env.PONY_RELEASE_TAG }}"
+          $exists = gh release view $tag --json isDraft -q .isDraft 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $exists) {
+            gh release create $tag --draft --title $tag --generate-notes --repo "${{ github.repository }}"
+          }
+          gh release upload $tag dist\* --clobber --repo "${{ github.repository }}"
+
+      - name: Upload dist as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Mirror to MinIO and publish
+    needs: [preflight, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Verify built assets match manifest
+        run: |
+          set -euo pipefail
+          ver="${{ needs.preflight.outputs.version }}"
+          asset="pony-vesper_${ver}_x64.zip"
+          expected="$(jq -r '.platforms["windows-x86_64"].sha256' dist/latest.json)"
+          actual="$(sha256sum "dist/$asset" | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::sha256 mismatch in latest.json ($expected != $actual)"
+            exit 1
+          fi
+          echo "artifact digest verified: $actual"
+
+      - name: Mirror assets and manifest to MinIO (primary)
+        run: |
+          set -euo pipefail
+          ver="${{ needs.preflight.outputs.version }}"
+          asset="pony-vesper_${ver}_x64.zip"
+          workdir="$(mktemp -d)"
+          node -e '
+            const fs = require("fs");
+            const [src, dst, prefix, name] = process.argv.slice(1);
+            const m = JSON.parse(fs.readFileSync(src, "utf8"));
+            m.platforms["windows-x86_64"].url = prefix + name;
+            fs.writeFileSync(dst, JSON.stringify(m));
+          ' dist/latest.json "${workdir}/latest.json" "${PONY_MINIO_URL_PREFIX}" "${asset}"
+          cat > "${workdir}/aws-config" <<'EOF'
+          [default]
+          retry_mode = standard
+          max_attempts = 5
+          s3 =
+            preferred_transfer_client = classic
+            max_concurrent_requests = 2
+            multipart_chunksize = 5MB
+          EOF
+          export AWS_CONFIG_FILE="${workdir}/aws-config"
+          upload() {
+            local src="$1" key="$2" ctype="$3" cache="$4" attempt
+            for attempt in 1 2 3 4 5; do
+              if aws --endpoint-url "${PONY_MINIO_ENDPOINT}" --cli-connect-timeout 30 --cli-read-timeout 300 \
+                s3 cp "$src" "s3://${PONY_MINIO_BUCKET}/${key}" \
+                --only-show-errors --content-type "$ctype" --cache-control "$cache"; then
+                return 0
+              fi
+              echo "::warning::upload of ${key} failed on attempt ${attempt}/5; retrying..."
+              sleep $((attempt * 5))
+            done
+            echo "::error::failed to upload ${key} to MinIO after 5 attempts"
+            return 1
+          }
+          upload "dist/${asset}" "$asset" application/octet-stream "public, max-age=31536000, immutable"
+          upload "dist/${asset}.sha256" "${asset}.sha256" text/plain "public, max-age=31536000, immutable"
+          upload "${workdir}/latest.json" latest.json application/json "public, max-age=0, must-revalidate"
+          curl -fsS --retry 5 --retry-delay 3 "${PONY_MINIO_URL_PREFIX}latest.json" -o "${workdir}/mirror-latest.json"
+          if [ "$(jq -r '.version // empty' "${workdir}/mirror-latest.json")" != "$ver" ]; then
+            echo "::error::mirror latest.json version mismatch for ${ver}"
+            exit 1
+          fi
+          echo "mirror synced: ${PONY_MINIO_URL_PREFIX}latest.json (${ver})"
+
+      - name: Publish draft as latest
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY}"
+          tag="${PONY_RELEASE_TAG}"
+          id="$(gh api "repos/${repo}/releases/tags/${tag}" --jq '.id')"
+          draft="$(gh api "repos/${repo}/releases/${id}" --jq '.draft')"
+          if [ "$draft" != "true" ]; then
+            echo "::error::release ${id} (${tag}) is not a draft; refusing to publish"
+            exit 1
+          fi
+          assets="$(gh api "repos/${repo}/releases/${id}/assets?per_page=100" --paginate --jq '.[].name')"
+          for name in "pony-vesper_${{ needs.preflight.outputs.version }}_x64.zip" "pony-vesper_${{ needs.preflight.outputs.version }}_x64.zip.sha256" latest.json; do
+            count="$(printf '%s\n' "$assets" | awk -v n="$name" '$0 == n { c++ } END { print c + 0 }')"
+            if [ "$count" -ne 1 ]; then
+              echo "::error::expected exactly 1 asset named '$name', found $count"
+              exit 1
+            fi
+          done
+          gh api -X PATCH "repos/${repo}/releases/${id}" -F draft=false -F prerelease=false -f make_latest=true > /dev/null
+          echo "published ${tag}"
+
+      - name: Post-publish verification (GitHub fallback + MinIO primary)
+        run: |
+          set -euo pipefail
+          ver="${{ needs.preflight.outputs.version }}"
+          asset="pony-vesper_${ver}_x64.zip"
+          curl -fsSL --retry 5 --retry-delay 3 \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json" -o /tmp/gh-latest.json
+          if [ "$(jq -r '.version' /tmp/gh-latest.json)" != "$ver" ]; then
+            echo "::error::GitHub latest.json version mismatch"
+            exit 1
+          fi
+          if [ "$(jq -r '.platforms["windows-x86_64"].url' /tmp/gh-latest.json)" != \
+               "https://github.com/${GITHUB_REPOSITORY}/releases/download/${PONY_RELEASE_TAG}/${asset}" ]; then
+            echo "::error::GitHub latest.json url is not the release asset"
+            exit 1
+          fi
+          curl -fsS "${PONY_MINIO_URL_PREFIX}latest.json" -o /tmp/mirror-latest.json
+          if [ "$(jq -r '.version' /tmp/mirror-latest.json)" != "$ver" ]; then
+            echo "::error::MinIO latest.json version mismatch"
+            exit 1
+          fi
+          curl -fsSI "${PONY_MINIO_URL_PREFIX}${asset}" | head -1 | grep -q '200' || {
+            echo "::error::mirrored asset ${asset} is not reachable"
+            exit 1
+          }
+          echo "post-publish verification passed for ${PONY_RELEASE_TAG}"
