@@ -141,12 +141,30 @@ impl AgentEngine {
         llm_cfg: ProviderConfig,
         llm_transport: Arc<dyn LlmTransport>,
     ) -> Self {
+        Self::new_with_shared_config(
+            gate,
+            privacy,
+            platform,
+            cost,
+            Arc::new(Mutex::new(llm_cfg)),
+            llm_transport,
+        )
+    }
+
+    pub fn new_with_shared_config(
+        gate: Arc<SafetyGate>,
+        privacy: Arc<PrivacyShield>,
+        platform: Arc<dyn PlatformDriver>,
+        cost: Arc<CostGuard>,
+        llm_cfg: Arc<Mutex<ProviderConfig>>,
+        llm_transport: Arc<dyn LlmTransport>,
+    ) -> Self {
         Self {
             gate,
             privacy,
             platform,
             cost,
-            llm_cfg: Arc::new(Mutex::new(llm_cfg)),
+            llm_cfg,
             llm_transport,
             inner: Mutex::new(EngineInner {
                 state: AgentState::Idle,
