@@ -29,9 +29,9 @@ use pony_vesper_mcp::McpServer;
 use pony_vesper_platform::MockPlatformDriver;
 #[cfg(feature = "os-native")]
 use pony_vesper_platform::NativePlatformDriver;
-use pony_vesper_platform::{
-    overlay_policy_for, MockOverlayWindow, MockTrayAdapter, OsBackendKind, PlatformDriver,
-};
+use pony_vesper_platform::{overlay_policy_for, OsBackendKind, PlatformDriver};
+#[cfg(not(all(feature = "os-native", target_os = "windows")))]
+use pony_vesper_platform::{MockOverlayWindow, MockTrayAdapter};
 use pony_vesper_safety::{
     DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, PrivacyShield, Redacted, SafetyGate,
     ShutdownToken,
@@ -285,11 +285,20 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     #[cfg(not(feature = "os-native"))]
     let tts: Arc<dyn TtsEngine> = Arc::new(MockTts::default());
 
-    let policy = overlay_policy_for(config.os_backend);
-    let overlay = Arc::new(MockOverlayWindow::new(
-        policy.supports_native_capture_exclusion,
-    ));
-    let tray = Arc::new(MockTrayAdapter::new(true));
+    let _policy = overlay_policy_for(config.os_backend);
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let overlay: Arc<dyn pony_vesper_platform::OverlayWindowExt> =
+        Arc::new(pony_vesper_platform::Win32OverlayWindow::unbound());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let overlay: Arc<dyn pony_vesper_platform::OverlayWindowExt> =
+        // Fail safe: without a bound native OS overlay handle, require CaptureHideGuard.
+        Arc::new(MockOverlayWindow::new(false));
+
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let tray: Arc<dyn pony_vesper_platform::TrayAdapter> =
+        Arc::new(pony_vesper_platform::Win32TrayAdapter::new());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let tray: Arc<dyn pony_vesper_platform::TrayAdapter> = Arc::new(MockTrayAdapter::new(true));
 
     let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
         .with_diagnostics(config.diagnostics.clone());

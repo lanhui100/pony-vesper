@@ -5,7 +5,7 @@
 //! decoding, and argv/env validation) are always compiled and unit-tested offline.
 //! The live `NativePlatformDriver` is enabled under `#[cfg(feature = "os-native")]`.
 
-use pony_vesper_safety::{hex_encode, sha256};
+use pony_vesper_safety::{hex_encode, sha256, PixelRect};
 
 #[cfg(feature = "os-native")]
 use std::process::{Command, Stdio};
@@ -98,6 +98,79 @@ pub fn compute_ui_state_hash(
     payload.push(0);
     payload.extend_from_slice(window_class.as_bytes());
     hex_encode(&sha256(&payload))
+}
+
+/// Computes a TOCTOU SHA-256 UI state hash that also binds focused element role, password-field
+/// status, and browser URL domain (when available from UI Automation).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_ui_state_hash_with_focus(
+    pid: u32,
+    window_id: u64,
+    process_path: &str,
+    window_title: &str,
+    window_class: &str,
+    element_role: Option<&str>,
+    is_password_field: bool,
+    url_domain: Option<&str>,
+) -> String {
+    let role = element_role.unwrap_or("");
+    let domain = url_domain.unwrap_or("");
+    let mut payload = Vec::with_capacity(
+        40 + process_path.len()
+            + window_title.len()
+            + window_class.len()
+            + role.len()
+            + domain.len(),
+    );
+    payload.extend_from_slice(&pid.to_le_bytes());
+    payload.extend_from_slice(&window_id.to_le_bytes());
+    payload.extend_from_slice(process_path.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(window_title.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(window_class.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(role.as_bytes());
+    payload.push(0);
+    payload.push(u8::from(is_password_field));
+    payload.push(0);
+    payload.extend_from_slice(domain.as_bytes());
+    hex_encode(&sha256(&payload))
+}
+
+/// Clips a virtual-desktop rectangle `(left, top, right, bottom)` into buffer-local `PixelRect`
+/// coordinates relative to `(origin_x, origin_y)` for a `(buf_w, buf_h)` screenshot.
+pub fn clip_screen_rect_to_buffer(
+    rect: (i32, i32, i32, i32),
+    origin: (i32, i32),
+    buf_w: u32,
+    buf_h: u32,
+) -> Option<PixelRect> {
+    if buf_w == 0 || buf_h == 0 || rect.2 <= rect.0 || rect.3 <= rect.1 {
+        return None;
+    }
+    let rel_left = i64::from(rect.0) - i64::from(origin.0);
+    let rel_top = i64::from(rect.1) - i64::from(origin.1);
+    let rel_right = i64::from(rect.2) - i64::from(origin.0);
+    let rel_bottom = i64::from(rect.3) - i64::from(origin.1);
+
+    let max_x = i64::from(buf_w);
+    let max_y = i64::from(buf_h);
+
+    let x0 = rel_left.clamp(0, max_x);
+    let y0 = rel_top.clamp(0, max_y);
+    let x1 = rel_right.clamp(0, max_x);
+    let y1 = rel_bottom.clamp(0, max_y);
+
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(PixelRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
 }
 
 /// Normalizes a virtual-desktop coordinate (`coord` in `[origin, origin + extent - 1]`)
@@ -417,23 +490,49 @@ impl NativePlatformDriver {
         }
     }
 
-    fn target_context_from_info(id: WindowIdentity, window_id: u64) -> TargetContext {
-        let ui_state_hash = compute_ui_state_hash(
+    fn target_context_from_info(&self, id: WindowIdentity, window_id: u64) -> TargetContext {
+        #[cfg(target_os = "windows")]
+        let (url_domain, element_role, element_label, is_password_field) = {
+            let focus = crate::win32_uia::query_focused_ui(
+                window_id as usize as *mut std::ffi::c_void,
+                &id.process_path,
+            );
+            let label = focus.label.map(|l| {
+                if focus.is_password_field {
+                    l
+                } else {
+                    self.privacy.redact_text(&l)
+                }
+            });
+            (focus.url_domain, focus.role, label, focus.is_password_field)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (url_domain, element_role, element_label, is_password_field): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = (None, None, None, false);
+
+        let ui_state_hash = compute_ui_state_hash_with_focus(
             id.pid,
             window_id,
             &id.process_path,
             &id.window_title,
             &id.window_class,
+            element_role.as_deref(),
+            is_password_field,
+            url_domain.as_deref(),
         );
         TargetContext {
             pid: id.pid,
             process_path: id.process_path,
             window_id,
             window_title: id.window_title,
-            url_domain: None,
-            element_role: None,
-            element_label: None,
-            is_password_field: false,
+            url_domain,
+            element_role,
+            element_label,
+            is_password_field,
             ui_state_hash,
         }
     }
@@ -565,7 +664,7 @@ impl PlatformDriver for NativePlatformDriver {
 
     fn active_target_context(&self) -> Result<TargetContext, PlatformError> {
         let (id, window_id) = os_backend::active_window_info()?;
-        Ok(Self::target_context_from_info(id, window_id))
+        Ok(self.target_context_from_info(id, window_id))
     }
 
     fn capture_screenshot(
@@ -588,24 +687,34 @@ impl PlatformDriver for NativePlatformDriver {
             None => None,
         };
 
-        let raw = os_backend::capture_raw_screenshot()?;
+        let raw = os_backend::capture_raw_screenshot(privacy)?;
         Ok(privacy.redact_screenshot(raw)?)
     }
 
     fn read_ui_tree(&self, privacy: &PrivacyShield) -> Result<UiTreeSnapshot, PlatformError> {
         let (id, window_id) = os_backend::active_window_info()?;
         privacy.check_window_allowed(&id)?;
-        let context = Self::target_context_from_info(id, window_id);
-        let bounds = os_backend::active_window_bounds().unwrap_or((0, 0, 0, 0));
-        let root_node = UiNode {
-            role: "window".to_string(),
-            label: privacy.redact_text(&context.window_title),
-            is_password_field: false,
-            bounds,
-        };
+        let context = self.target_context_from_info(id, window_id);
+        #[cfg(target_os = "windows")]
+        let mut nodes = crate::win32_uia::read_bounded_ui_tree(
+            window_id as usize as *mut std::ffi::c_void,
+            privacy,
+        );
+        #[cfg(not(target_os = "windows"))]
+        let mut nodes: Vec<UiNode> = Vec::new();
+
+        if nodes.is_empty() {
+            let bounds = os_backend::active_window_bounds().unwrap_or((0, 0, 0, 0));
+            nodes.push(UiNode {
+                role: "window".to_string(),
+                label: privacy.redact_text(&context.window_title),
+                is_password_field: context.is_password_field,
+                bounds,
+            });
+        }
         Ok(UiTreeSnapshot {
             context,
-            nodes: vec![root_node],
+            nodes,
             untrusted_source: true,
         })
     }
@@ -626,7 +735,7 @@ impl PlatformDriver for NativePlatformDriver {
         // Single atomic OS foreground query for both fail-closed PrivacyShield and TOCTOU check.
         let (live_id, live_window_id) = os_backend::active_window_info()?;
         self.privacy.check_window_allowed(&live_id)?;
-        let live_ctx = Self::target_context_from_info(live_id, live_window_id);
+        let live_ctx = self.target_context_from_info(live_id, live_window_id);
         if live_ctx.pid != approved.target_pid()
             || live_ctx.window_id != approved.window_id()
             || live_ctx.ui_state_hash != approved.ui_state_hash()
@@ -711,16 +820,19 @@ impl PlatformDriver for NativePlatformDriver {
 mod os_backend {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::Once;
     use std::thread;
     use std::time::Duration;
 
-    use pony_vesper_safety::{MouseButton, ScreenshotBuffer, WindowIdentity};
+    use pony_vesper_safety::{
+        MouseButton, PixelRect, PrivacyShield, ScreenshotBuffer, WindowIdentity,
+    };
 
     use super::{
-        clamp_scroll_notches, key_name_to_vk_spec, normalize_virtual_desktop_coord,
-        plan_type_text_segments, TypeTextSegment, Win32KeySpec, TYPE_TEXT_MAX_UTF16_CHUNK,
+        clamp_scroll_notches, clip_screen_rect_to_buffer, key_name_to_vk_spec,
+        normalize_virtual_desktop_coord, plan_type_text_segments, TypeTextSegment, Win32KeySpec,
+        TYPE_TEXT_MAX_UTF16_CHUNK,
     };
     use crate::driver::PlatformError;
 
@@ -851,6 +963,14 @@ mod os_backend {
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn GetWindowDisplayAffinity(hwnd: Hwnd, pdw_affinity: *mut u32) -> i32;
+        fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -1108,7 +1228,251 @@ mod os_backend {
         }
     }
 
-    pub fn capture_raw_screenshot() -> Result<ScreenshotBuffer, PlatformError> {
+    fn window_identity_for_hwnd(hwnd: Hwnd) -> WindowIdentity {
+        let mut pid: u32 = 0;
+        // SAFETY: `hwnd` is non-null and `pid` is a valid mutable stack variable.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+
+        let mut title_buf = [0u16; 512];
+        // SAFETY: `title_buf` has capacity 512 UTF-16 code units.
+        let title_len =
+            unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let window_title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            String::new()
+        };
+
+        let mut class_buf = [0u16; 256];
+        // SAFETY: `class_buf` has capacity 256 UTF-16 code units.
+        let class_len =
+            unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+        let window_class = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let mut process_path = String::new();
+        if pid != 0 {
+            // SAFETY: OpenProcess/QueryFullProcessImageNameW/CloseHandle operate on owned handle.
+            unsafe {
+                let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !proc_handle.is_null() {
+                    let mut path_buf = [0u16; 1024];
+                    let mut path_len = path_buf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        proc_handle,
+                        0,
+                        path_buf.as_mut_ptr(),
+                        &mut path_len,
+                    ) != 0
+                        && (path_len as usize) <= path_buf.len()
+                    {
+                        process_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                    }
+                    CloseHandle(proc_handle);
+                }
+            }
+            if process_path.is_empty() {
+                process_path = "<elevated-or-inaccessible>".into();
+            }
+        }
+
+        WindowIdentity {
+            pid,
+            process_path,
+            bundle_id: None,
+            window_class,
+            window_title,
+        }
+    }
+
+    fn window_rect_for_hwnd(hwnd: Hwnd) -> Option<Rect> {
+        // SAFETY: Reads DWM extended frame bounds with GetWindowRect fallback.
+        unsafe {
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut Rect).cast::<c_void>(),
+                size_of::<Rect>() as u32,
+            ) == 0;
+            if !dwm_ok && GetWindowRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+            Some(r)
+        }
+    }
+
+    struct SensitiveEnumCtx<'a> {
+        privacy: &'a PrivacyShield,
+        origin: (i32, i32),
+        buf_w: u32,
+        buf_h: u32,
+        regions: Vec<PixelRect>,
+    }
+
+    unsafe extern "system" fn enum_sensitive_windows_proc(hwnd: Hwnd, l_param: isize) -> i32 {
+        if hwnd.is_null() || l_param == 0 {
+            return 1;
+        }
+        // SAFETY: `l_param` points to stack-owned `SensitiveEnumCtx` for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(l_param as *mut SensitiveEnumCtx<'_>) };
+        // SAFETY: Read-only window visibility checks.
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+        if !visible {
+            return 1;
+        }
+        let Some(rect) = window_rect_for_hwnd(hwnd) else {
+            return 1;
+        };
+        let Some(clipped) = clip_screen_rect_to_buffer(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            ctx.origin,
+            ctx.buf_w,
+            ctx.buf_h,
+        ) else {
+            return 1;
+        };
+
+        let mut affinity: u32 = 0;
+        // SAFETY: Queries whether the window requested capture protection (WDA_MONITOR / WDA_EXCLUDEFROMCAPTURE).
+        let affinity_protected =
+            unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity != 0 };
+        let identity = window_identity_for_hwnd(hwnd);
+        if (affinity_protected || ctx.privacy.check_window_allowed(&identity).is_err())
+            && !ctx.regions.contains(&clipped)
+        {
+            ctx.regions.push(clipped);
+        }
+        1
+    }
+
+    fn collect_sensitive_window_regions(
+        privacy: &PrivacyShield,
+        origin: (i32, i32),
+        buf_w: u32,
+        buf_h: u32,
+    ) -> Vec<PixelRect> {
+        let mut ctx = SensitiveEnumCtx {
+            privacy,
+            origin,
+            buf_w,
+            buf_h,
+            regions: Vec::new(),
+        };
+        // SAFETY: `ctx` lives on the stack for the entire synchronous `EnumWindows` call.
+        unsafe {
+            let _ = EnumWindows(
+                enum_sensitive_windows_proc,
+                (&mut ctx as *mut SensitiveEnumCtx<'_>) as isize,
+            );
+        }
+        ctx.regions
+    }
+
+    /// Captures a single window via `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)`.
+    #[allow(dead_code)]
+    pub fn capture_window_printwindow(hwnd: Hwnd) -> Result<ScreenshotBuffer, PlatformError> {
+        const PW_RENDERFULLCONTENT: u32 = 2;
+        if hwnd.is_null() {
+            return Err(PlatformError::Io("null hwnd for PrintWindow".into()));
+        }
+        let rect = window_rect_for_hwnd(hwnd)
+            .ok_or_else(|| PlatformError::Io("failed to query window bounds".into()))?;
+        let width = rect.right.saturating_sub(rect.left);
+        let height = rect.bottom.saturating_sub(rect.top);
+        if width <= 0 || height <= 0 {
+            return Err(PlatformError::Io(
+                "empty window bounds for PrintWindow".into(),
+            ));
+        }
+        // SAFETY: GDI handles are checked and released via RAII guards.
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err(PlatformError::Io("GetDC failed".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(PlatformError::Io("CreateCompatibleDC failed".into()));
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            if bitmap.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(PlatformError::Io("CreateCompatibleBitmap failed".into()));
+            }
+            let old_obj = SelectObject(mem_dc, bitmap);
+            let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+            SelectObject(mem_dc, old_obj);
+            if ok == 0 {
+                DeleteObject(bitmap);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(PlatformError::Io("PrintWindow failed".into()));
+            }
+            let pixel_bytes = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| PlatformError::Io("PrintWindow buffer overflow".into()))?;
+            let mut bgra = vec![0u8; pixel_bytes];
+            let mut bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: width,
+                    bi_height: -height,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let rows = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height as u32,
+                bgra.as_mut_ptr().cast::<c_void>(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            DeleteObject(bitmap);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            if rows == 0 {
+                return Err(PlatformError::Io("GetDIBits failed for PrintWindow".into()));
+            }
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            Ok(ScreenshotBuffer {
+                width: width as u32,
+                height: height as u32,
+                rgba: bgra,
+                sensitive_regions: Vec::new(),
+            })
+        }
+    }
+
+    pub fn capture_raw_screenshot(
+        privacy: &PrivacyShield,
+    ) -> Result<ScreenshotBuffer, PlatformError> {
         ensure_dpi_awareness();
         struct ScreenDcGuard(Hdc);
         impl Drop for ScreenDcGuard {
@@ -1144,13 +1508,18 @@ mod os_backend {
             }
         }
 
+        // Capture full virtual desktop so multi-monitor coordinates match `click()`.
+        let (vx, vy, width, height) = virtual_screen_rect();
+        if width <= 0 || height <= 0 {
+            return Err(PlatformError::Io("invalid virtual screen metrics".into()));
+        }
+
+        // Enumerate sensitive/protected windows BEFORE BitBlt to prevent TOCTOU leaks.
+        let mut sensitive_regions =
+            collect_sensitive_window_regions(privacy, (vx, vy), width as u32, height as u32);
+
         // SAFETY: All GDI handles are checked for null and released via RAII guards.
         unsafe {
-            let width = GetSystemMetrics(SM_CXSCREEN);
-            let height = GetSystemMetrics(SM_CYSCREEN);
-            if width <= 0 || height <= 0 {
-                return Err(PlatformError::Io("invalid primary screen metrics".into()));
-            }
             let screen_dc = ScreenDcGuard(GetDC(null_mut()));
             if screen_dc.0.is_null() {
                 return Err(PlatformError::Io("GetDC failed".into()));
@@ -1164,10 +1533,19 @@ mod os_backend {
                 return Err(PlatformError::Io("CreateCompatibleBitmap failed".into()));
             }
             let old_obj = SelectObject(mem_dc.0, bitmap.0);
-            let blt_ok = BitBlt(mem_dc.0, 0, 0, width, height, screen_dc.0, 0, 0, SRCCOPY);
+            let blt_ok = BitBlt(mem_dc.0, 0, 0, width, height, screen_dc.0, vx, vy, SRCCOPY);
             SelectObject(mem_dc.0, old_obj);
             if blt_ok == 0 {
                 return Err(PlatformError::Io("BitBlt failed".into()));
+            }
+
+            // Re-enumerate AFTER BitBlt and union so windows appearing mid-capture are also masked.
+            for rect in
+                collect_sensitive_window_regions(privacy, (vx, vy), width as u32, height as u32)
+            {
+                if !sensitive_regions.contains(&rect) {
+                    sensitive_regions.push(rect);
+                }
             }
 
             let pixel_bytes = (width as usize)
@@ -1209,12 +1587,11 @@ mod os_backend {
                 px.swap(0, 2);
                 px[3] = 255;
             }
-            let _ = null::<u8>();
             Ok(ScreenshotBuffer {
                 width: width as u32,
                 height: height as u32,
                 rgba: bgra,
-                sensitive_regions: Vec::new(),
+                sensitive_regions,
             })
         }
     }
@@ -1376,7 +1753,7 @@ mod os_backend {
     use std::fs;
     use std::process::Command;
 
-    use pony_vesper_safety::{MouseButton, ScreenshotBuffer, WindowIdentity};
+    use pony_vesper_safety::{MouseButton, PrivacyShield, ScreenshotBuffer, WindowIdentity};
 
     use super::decode_uncompressed_bmp_rgba;
     use crate::driver::PlatformError;
@@ -1423,7 +1800,9 @@ mod os_backend {
         None
     }
 
-    pub fn capture_raw_screenshot() -> Result<ScreenshotBuffer, PlatformError> {
+    pub fn capture_raw_screenshot(
+        _privacy: &PrivacyShield,
+    ) -> Result<ScreenshotBuffer, PlatformError> {
         let path = std::env::temp_dir().join(format!("pony-vesper-cap-{}.bmp", std::process::id()));
         let status = Command::new("screencapture")
             .arg("-x")
@@ -1504,7 +1883,7 @@ mod os_backend {
     use std::fs;
     use std::process::Command;
 
-    use pony_vesper_safety::{MouseButton, ScreenshotBuffer, WindowIdentity};
+    use pony_vesper_safety::{MouseButton, PrivacyShield, ScreenshotBuffer, WindowIdentity};
 
     use crate::driver::PlatformError;
 
@@ -1563,7 +1942,9 @@ mod os_backend {
         None
     }
 
-    pub fn capture_raw_screenshot() -> Result<ScreenshotBuffer, PlatformError> {
+    pub fn capture_raw_screenshot(
+        _privacy: &PrivacyShield,
+    ) -> Result<ScreenshotBuffer, PlatformError> {
         Err(PlatformError::Io(
             "Linux screenshot capture requires an X11/Wayland capture tool".into(),
         ))
@@ -1805,5 +2186,65 @@ mod tests {
         let (w, h, rgba) = decode_uncompressed_bmp_rgba(&bmp).expect("valid bmp");
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgba, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn clip_screen_rect_to_buffer_handles_negative_origins_and_partial_overlap() {
+        // Virtual desktop starts at (-1920, 0), size 3840x1080
+        assert_eq!(
+            clip_screen_rect_to_buffer((-2000, -50, -1800, 100), (-1920, 0), 3840, 1080),
+            Some(PixelRect {
+                x: 0,
+                y: 0,
+                width: 120,
+                height: 100
+            })
+        );
+        // Completely outside
+        assert_eq!(
+            clip_screen_rect_to_buffer((5000, 0, 5200, 100), (-1920, 0), 3840, 1080),
+            None
+        );
+        // Degenerate/inverted rect
+        assert_eq!(
+            clip_screen_rect_to_buffer((100, 100, 100, 200), (0, 0), 1920, 1080),
+            None
+        );
+    }
+
+    #[test]
+    fn ui_state_hash_with_focus_changes_on_password_or_domain_shift() {
+        let base = compute_ui_state_hash_with_focus(
+            42,
+            7,
+            "chrome.exe",
+            "Sign in",
+            "Chrome_WidgetWin_1",
+            Some("edit"),
+            false,
+            Some("example.com"),
+        );
+        let pw = compute_ui_state_hash_with_focus(
+            42,
+            7,
+            "chrome.exe",
+            "Sign in",
+            "Chrome_WidgetWin_1",
+            Some("edit"),
+            true,
+            Some("example.com"),
+        );
+        let other_domain = compute_ui_state_hash_with_focus(
+            42,
+            7,
+            "chrome.exe",
+            "Sign in",
+            "Chrome_WidgetWin_1",
+            Some("edit"),
+            false,
+            Some("evil.example"),
+        );
+        assert_ne!(base, pw);
+        assert_ne!(base, other_domain);
     }
 }
