@@ -10,6 +10,8 @@ use pony_vesper_safety::{hex_encode, sha256};
 use std::process::{Command, Stdio};
 #[cfg(feature = "os-native")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "os-native")]
+use std::sync::Arc;
 
 #[cfg(feature = "os-native")]
 use pony_vesper_safety::{
@@ -27,18 +29,30 @@ use crate::driver::{
 pub const SAFE_CHILD_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
+    "USER",
     "LANG",
+    "LC_ALL",
     "TERM",
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
     "SYSTEMROOT",
     "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
     "USERPROFILE",
     "APPDATA",
     "LOCALAPPDATA",
     "TEMP",
     "TMP",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PUBLIC",
 ];
 
 /// Computes a deterministic SHA-256 UI state hash for TOCTOU binding.
@@ -190,6 +204,7 @@ pub struct NativePlatformDriver {
     synthetic_tag: u64,
     generation: AtomicU64,
     safe_env: Vec<(String, String)>,
+    privacy: Arc<PrivacyShield>,
 }
 
 #[cfg(feature = "os-native")]
@@ -206,6 +221,13 @@ impl NativePlatformDriver {
     }
 
     pub fn with_safe_env(safe_env: Vec<(String, String)>) -> Self {
+        Self::with_safe_env_and_privacy(safe_env, Arc::new(PrivacyShield::default()))
+    }
+
+    pub fn with_safe_env_and_privacy(
+        safe_env: Vec<(String, String)>,
+        privacy: Arc<PrivacyShield>,
+    ) -> Self {
         let rnd = generate_random_bytes_32();
         let mut tag = u64::from_le_bytes([
             rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7],
@@ -217,6 +239,7 @@ impl NativePlatformDriver {
             synthetic_tag: tag,
             generation: AtomicU64::new(1),
             safe_env,
+            privacy,
         }
     }
 
@@ -397,7 +420,7 @@ impl PlatformDriver for NativePlatformDriver {
 
         // Live TOCTOU + fail-closed PrivacyShield re-verification before side effects.
         let live_id = self.active_window_identity()?;
-        PrivacyShield::default().check_window_allowed(&live_id)?;
+        self.privacy.check_window_allowed(&live_id)?;
         let live_ctx = self.active_target_context()?;
         if live_ctx.pid != approved.target_pid()
             || live_ctx.window_id != approved.window_id()
@@ -736,6 +759,9 @@ mod os_backend {
                     }
                     CloseHandle(proc_handle);
                 }
+            }
+            if process_path.is_empty() {
+                process_path = "<elevated-or-inaccessible>".into();
             }
         }
 

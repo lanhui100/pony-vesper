@@ -1,5 +1,6 @@
-//! Cross-platform OS-native `TtsEngine` (Windows SAPI5 via PowerShell, macOS `say`,
-//! Linux `espeak-ng`/`espeak`/`spd-say`) with zero `unsafe` code and zero shell interpolation.
+//! Cross-platform OS-native `TtsEngine` (Windows SAPI5 via persistent UTF-8 PowerShell worker,
+//! macOS `say`, Linux `espeak-ng`/`espeak`/`spd-say`) with zero `unsafe` code and zero shell
+//! interpolation.
 //!
 //! Speech text is always delivered over child `stdin` (never interpolated into a command string),
 //! and `stop()` immediately terminates the active child process.
@@ -12,7 +13,11 @@ use crate::pipeline::{TtsEngine, VoiceError};
 
 const MAX_SPEECH_CHARS: usize = 2_048;
 
-const TTS_ENV_ALLOWLIST: &[&str] = &[
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Allowlisted non-secret environment variables safe to forward to OS TTS backends.
+pub const TTS_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "LANG",
@@ -21,11 +26,28 @@ const TTS_ENV_ALLOWLIST: &[&str] = &[
     "PULSE_SERVER",
     "SYSTEMROOT",
     "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
     "TEMP",
     "TMP",
 ];
 
-/// Cleans markdown markers and control characters so spoken replies sound natural.
+/// PowerShell SAPI5 persistent UTF-8 line-reader script (always compiled for unit testing).
+pub const WINDOWS_SAPI_WORKER_SCRIPT: &str = concat!(
+    "Add-Type -AssemblyName System.Speech; ",
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+    "$r = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false)); ",
+    "while (($line = $r.ReadLine()) -ne $null) { ",
+    "$s.SpeakAsyncCancelAll(); ",
+    "if ($line.Length -gt 0) { [void]$s.SpeakAsync($line) } ",
+    "}"
+);
+
+/// Cleans markdown markers and control characters so spoken replies sound natural
+/// and fit on a single UTF-8 line for persistent stdin workers.
 pub fn sanitize_for_speech(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_SPEECH_CHARS));
     let mut last_was_space = true;
@@ -95,12 +117,8 @@ impl NativeTtsEngine {
     fn spawn_backend(&self) -> Result<Child, VoiceError> {
         #[cfg(target_os = "windows")]
         {
-            const SAPI_SCRIPT: &str = concat!(
-                "Add-Type -AssemblyName System.Speech; ",
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-                "$t = [Console]::In.ReadToEnd(); ",
-                "if ($t) { $s.Speak($t) }"
-            );
+            use std::os::windows::process::CommandExt;
+
             let mut cmd = Command::new("powershell.exe");
             cmd.args([
                 "-NoProfile",
@@ -108,8 +126,9 @@ impl NativeTtsEngine {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                SAPI_SCRIPT,
+                WINDOWS_SAPI_WORKER_SCRIPT,
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -161,28 +180,83 @@ impl TtsEngine for NativeTtsEngine {
             return Ok(());
         }
 
-        // Stop any in-flight utterance before starting a new one.
-        self.stop();
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = self
+                .active_child
+                .lock()
+                .map_err(|_| VoiceError::TtsFailed("TTS worker lock poisoned".into()))?;
+            let needs_spawn = match guard.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                None => true,
+            };
+            if needs_spawn {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
+                *guard = Some(self.spawn_backend()?);
+            }
+            if let Some(child) = guard.as_mut() {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let mut line = String::with_capacity(clean.len() + 1);
+                    line.push_str(&clean);
+                    line.push('\n');
+                    if stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            // Retry once with a fresh worker if the persistent pipe closed unexpectedly.
+            if let Some(mut old) = guard.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            let mut fresh = self.spawn_backend()?;
+            if let Some(stdin) = fresh.stdin.as_mut() {
+                let mut line = String::with_capacity(clean.len() + 1);
+                line.push_str(&clean);
+                line.push('\n');
+                if let Err(err) = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.flush())
+                {
+                    let _ = fresh.kill();
+                    let _ = fresh.wait();
+                    return Err(VoiceError::TtsFailed(format!(
+                        "failed writing text to Windows TTS stdin: {err}"
+                    )));
+                }
+            }
+            *guard = Some(fresh);
+            Ok(())
+        }
 
-        let mut child = self.spawn_backend()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(err) = stdin.write_all(clean.as_bytes()) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Stop any in-flight utterance before starting a new one.
+            self.stop();
+
+            let mut child = self.spawn_backend()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(clean.as_bytes()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(VoiceError::TtsFailed(format!(
+                        "failed writing text to TTS stdin: {err}"
+                    )));
+                }
+                // Drop stdin so the TTS backend sees EOF and starts speaking immediately.
+            }
+
+            if let Ok(mut guard) = self.active_child.lock() {
+                *guard = Some(child);
+            } else {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(VoiceError::TtsFailed(format!(
-                    "failed writing text to TTS stdin: {err}"
-                )));
             }
-            // Drop stdin so the TTS backend sees EOF and starts speaking immediately.
+            Ok(())
         }
-
-        if let Ok(mut guard) = self.active_child.lock() {
-            *guard = Some(child);
-        } else {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        Ok(())
     }
 
     fn stop(&self) {
@@ -209,11 +283,22 @@ mod tests {
     fn sanitize_for_speech_strips_markdown_and_controls() {
         let cleaned = sanitize_for_speech("### **Hello**\n`world`\x00   test!");
         assert_eq!(cleaned, "Hello world test!");
+        assert!(!cleaned.contains('\n'));
     }
 
     #[test]
     fn sanitize_for_speech_respects_char_bound() {
         let huge = "a".repeat(MAX_SPEECH_CHARS + 500);
         assert_eq!(sanitize_for_speech(&huge).chars().count(), MAX_SPEECH_CHARS);
+    }
+
+    #[test]
+    fn windows_sapi_script_sets_utf8_input_encoding_and_allowlist_has_comspec() {
+        assert!(WINDOWS_SAPI_WORKER_SCRIPT.contains("OpenStandardInput()"));
+        assert!(WINDOWS_SAPI_WORKER_SCRIPT.contains("UTF8Encoding"));
+        assert!(WINDOWS_SAPI_WORKER_SCRIPT.contains("SpeakAsyncCancelAll()"));
+        assert!(WINDOWS_SAPI_WORKER_SCRIPT.contains("SpeakAsync($line)"));
+        assert!(TTS_ENV_ALLOWLIST.contains(&"COMSPEC"));
+        assert!(TTS_ENV_ALLOWLIST.contains(&"APPDATA"));
     }
 }

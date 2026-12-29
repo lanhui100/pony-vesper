@@ -8,7 +8,10 @@ pub(crate) mod native_driver;
 
 #[cfg(feature = "os-native")]
 pub use audio_capture::NativeAudioInput;
-pub use audio_capture::{bytes_le_to_pcm16, CAPTURE_FRAME_SAMPLES, CAPTURE_SAMPLE_RATE_HZ};
+pub use audio_capture::{
+    bytes_le_to_pcm16, mmresult_description, CAPTURE_FRAME_SAMPLES, CAPTURE_SAMPLE_RATE_HZ,
+    WINMM_RING_BUFFERS,
+};
 pub use driver::{
     CaptureHideGuard, ExecutionReceipt, InputGuard, ObservedInputEvent, OverlayWindowExt,
     PlatformDriver, PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,

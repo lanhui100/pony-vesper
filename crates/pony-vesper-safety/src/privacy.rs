@@ -163,6 +163,23 @@ impl Default for PrivacyShield {
                 "DISPLAY".into(),
                 "WAYLAND_DISPLAY".into(),
                 "XDG_RUNTIME_DIR".into(),
+                "SYSTEMROOT".into(),
+                "WINDIR".into(),
+                "COMSPEC".into(),
+                "PATHEXT".into(),
+                "USERPROFILE".into(),
+                "APPDATA".into(),
+                "LOCALAPPDATA".into(),
+                "TEMP".into(),
+                "TMP".into(),
+                "PROGRAMFILES".into(),
+                "PROGRAMFILES(X86)".into(),
+                "COMMONPROGRAMFILES".into(),
+                "PROGRAMDATA".into(),
+                "SYSTEMDRIVE".into(),
+                "HOMEDRIVE".into(),
+                "HOMEPATH".into(),
+                "PUBLIC".into(),
             ],
         }
     }
@@ -172,7 +189,14 @@ impl PrivacyShield {
     /// Check if a window/process must be excluded from screenshots and UI tree reads.
     /// Matches executable path/basename, Bundle ID, and window class (not just title).
     pub fn check_window_allowed(&self, id: &WindowIdentity) -> Result<(), PrivacyError> {
-        let proc_lower = id.process_path.to_ascii_lowercase();
+        let trimmed = id.process_path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<elevated-or-inaccessible>") {
+            return Err(PrivacyError::ExcludedSensitiveProcess {
+                reason: "process_path unavailable (elevated/UIPI protected or unresolved process, fail-closed)"
+                    .into(),
+            });
+        }
+        let proc_lower = trimmed.to_ascii_lowercase();
         let basename = proc_lower
             .rsplit(['/', '\\'])
             .next()
@@ -263,7 +287,11 @@ impl PrivacyShield {
     {
         let mut clean = BTreeMap::new();
         for (k, v) in parent_env {
-            if self.env_whitelist.iter().any(|allowed| allowed == k) {
+            if self
+                .env_whitelist
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(k))
+            {
                 clean.insert(k.to_string(), v.to_string());
             }
         }

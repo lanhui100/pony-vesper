@@ -197,9 +197,11 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
     let privacy = Arc::new(PrivacyShield::default());
 
     #[cfg(feature = "os-native")]
-    let platform: Arc<dyn PlatformDriver> = Arc::new(NativePlatformDriver::with_safe_env(
-        config.safe_child_env.clone(),
-    ));
+    let platform: Arc<dyn PlatformDriver> =
+        Arc::new(NativePlatformDriver::with_safe_env_and_privacy(
+            config.safe_child_env.clone(),
+            Arc::clone(&privacy),
+        ));
     #[cfg(not(feature = "os-native"))]
     let platform: Arc<dyn PlatformDriver> = Arc::new(MockPlatformDriver::new());
 
