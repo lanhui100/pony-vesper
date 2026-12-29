@@ -366,32 +366,36 @@ impl UiController {
         }
     }
 
-    /// Finalizes a background multi-step execution result, speaking reply via TTS if requested.
+    /// Returns a cloned handle to the TTS sink so background workers can speak outside
+    /// the `UiController` mutex lock.
+    pub fn tts_arc(&self) -> Arc<dyn TtsEngine> {
+        Arc::clone(&self.tts)
+    }
+
+    /// Finalizes a background multi-step execution result and returns the redacted reply
+    /// text to speak via TTS *after* releasing the `UiController` lock.
     pub fn finish_multistep_result(
         &mut self,
         result: Result<HudSnapshot, CoreError>,
         speak_reply: bool,
         now_utc_secs: u64,
-    ) {
+    ) -> Option<String> {
         match result {
             Ok(snap) => {
-                if speak_reply && !snap.last_reply.is_empty() {
-                    let safe_reply = self.engine.privacy_shield().redact_text(&snap.last_reply);
-                    if let Err(err) = self.tts.speak(&safe_reply) {
-                        self.diagnostics.emit(
-                            DiagLevel::Warn,
-                            "pony-vesper-ui",
-                            &format!("TTS speak failed: {err}"),
-                        );
-                    }
-                }
+                let to_speak = if speak_reply && !snap.last_reply.is_empty() {
+                    Some(self.engine.privacy_shield().redact_text(&snap.last_reply))
+                } else {
+                    None
+                };
                 self.sync_tray_and_overlay(&snap);
+                to_speak
             }
             Err(err) => {
                 let msg = self.engine.privacy_shield().redact_text(&err.to_string());
                 self.step_status = format!("Error: {msg}");
                 self.report_error("pony-vesper-core", &msg);
                 self.sync_best_effort(now_utc_secs);
+                None
             }
         }
     }
@@ -540,7 +544,11 @@ impl UiController {
                 self.refresh(now_utc_secs)
             }
             HudCommand::ResumePaused => {
-                let _ = self.engine.resume_paused_goal(now_utc_secs, |_| {});
+                if let Err(err) = self.engine.resume_paused_goal(now_utc_secs, |_| {}) {
+                    let msg = self.engine.privacy_shield().redact_text(&err.to_string());
+                    self.step_status = format!("Resume failed: {msg}");
+                    self.report_error("pony-vesper-core", &msg);
+                }
                 self.refresh(now_utc_secs)
             }
             HudCommand::SteerGoal(msg) => {

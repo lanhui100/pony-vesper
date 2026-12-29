@@ -2,6 +2,7 @@
 //! check before LLM/CostGuard, RAII `InputGuard` around OS execution, lock-free snapshot
 //! composition, and guaranteed error-state recovery.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pony_vesper_platform::{
@@ -109,6 +110,7 @@ pub enum CoreError {
     Transition(TransitionError),
     Undo(UndoError),
     InterruptedDuringPlanning,
+    EngineBusy,
     LockPoisoned,
 }
 
@@ -122,6 +124,7 @@ impl std::fmt::Display for CoreError {
             Self::Transition(e) => write!(f, "state transition error: {e}"),
             Self::Undo(e) => write!(f, "undo error: {e}"),
             Self::InterruptedDuringPlanning => write!(f, "interrupted during planning"),
+            Self::EngineBusy => write!(f, "agent engine is already executing a multi-step goal"),
             Self::LockPoisoned => write!(f, "internal engine lock poisoned"),
         }
     }
@@ -136,7 +139,7 @@ impl std::error::Error for CoreError {
             Self::Cost(e) => Some(e),
             Self::Transition(e) => Some(e),
             Self::Undo(e) => Some(e),
-            Self::InterruptedDuringPlanning | Self::LockPoisoned => None,
+            Self::InterruptedDuringPlanning | Self::EngineBusy | Self::LockPoisoned => None,
         }
     }
 }
@@ -181,6 +184,7 @@ struct EngineInner {
     paused_goal: Option<PausedGoal>,
     steering_queue: Vec<String>,
     early_started_app: Option<String>,
+    pause_reason: Option<String>,
     undo: UndoStack,
     router: FastPathRouter,
 }
@@ -192,7 +196,16 @@ pub struct AgentEngine {
     cost: Arc<CostGuard>,
     llm_cfg: Arc<Mutex<ProviderConfig>>,
     llm_transport: Arc<dyn LlmTransport>,
+    active_run: AtomicBool,
+    pause_requested: AtomicBool,
     inner: Mutex<EngineInner>,
+}
+
+struct ActiveRunGuard<'a>(&'a AtomicBool);
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl AgentEngine {
@@ -229,6 +242,8 @@ impl AgentEngine {
             cost,
             llm_cfg,
             llm_transport,
+            active_run: AtomicBool::new(false),
+            pause_requested: AtomicBool::new(false),
             inner: Mutex::new(EngineInner {
                 state: AgentState::Idle,
                 partial_preview: None,
@@ -238,6 +253,7 @@ impl AgentEngine {
                 paused_goal: None,
                 steering_queue: Vec::new(),
                 early_started_app: None,
+                pause_reason: None,
                 undo: UndoStack::new(),
                 router: FastPathRouter::new(),
             }),
@@ -412,10 +428,31 @@ impl AgentEngine {
             .unwrap_or(false)
     }
 
+    /// Returns true if a multi-step goal is currently executing on this engine.
+    pub fn is_running_goal(&self) -> bool {
+        self.active_run.load(Ordering::Acquire)
+    }
+
+    /// Checks whether `command_text` is an urgent stop/cancel fast-path command.
+    pub fn is_urgent_stop_command(&self, command_text: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.router.resolve_final(command_text))
+            .map(|cmds| cmds.iter().any(|c| matches!(c, FastPathCommand::Stop)))
+            .unwrap_or(false)
+    }
+
     /// Queues a mid-task steering instruction that the running multi-step loop will pick up
     /// on its next turn without interrupting or restarting from scratch.
+    /// Sanitizes control characters and redacts secrets.
     pub fn steer_active_goal(&self, instruction: &str) {
-        let trimmed = instruction.trim();
+        let cleaned: String = instruction
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .collect();
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -426,16 +463,25 @@ impl AgentEngine {
         }
     }
 
-    /// Transitions an active Planning/Executing goal into `Paused` (human mouse takeover).
+    /// Requests a soft pause of the currently active multi-step goal (e.g. human mouse takeover).
+    /// Bumps the platform generation so in-flight planning/actions stop cleanly and save a
+    /// resumable `PausedGoal` without losing progress.
     pub fn pause_active_goal(&self, reason: &str) {
+        let safe_reason = self.privacy.redact_text(reason);
+        self.pause_requested.store(true, Ordering::SeqCst);
         if let Ok(mut inner) = self.inner.lock() {
-            if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
-                inner.state = next;
-                if let Some(ref mut paused) = inner.paused_goal {
-                    paused.reason = self.privacy.redact_text(reason);
-                }
+            inner.pause_reason = Some(safe_reason.clone());
+            if let Some(ref mut paused) = inner.paused_goal {
+                paused.reason = safe_reason;
             }
         }
+        let _ = self
+            .platform
+            .handle_observed_input(ObservedInputEvent::MouseMoved {
+                x: 64,
+                y: 0,
+                tag: None,
+            });
     }
 
     /// Resumes a previously paused multi-step goal from its saved step history.
@@ -447,6 +493,16 @@ impl AgentEngine {
     where
         F: FnMut(AgentProgressEvent),
     {
+        if self
+            .active_run
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CoreError::EngineBusy);
+        }
+        let _run_guard = ActiveRunGuard(&self.active_run);
+        self.pause_requested.store(false, Ordering::SeqCst);
+
         let paused = {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
             let Some(p) = inner.paused_goal.take() else {
@@ -472,54 +528,44 @@ impl AgentEngine {
         )
     }
 
-    /// Benson-style Early Start: when partial voice transcript begins with a safe local
-    /// app-open prefix (e.g. `"open notepad and ..."`), pre-launch once at `$0` before
-    /// the user finishes speaking.
-    pub fn try_early_start_partial(
-        &self,
-        partial: &str,
-        source: TriggerSource,
-        now_utc_secs: u64,
-    ) -> Result<Option<String>, CoreError> {
-        let trimmed = partial.trim();
-        let lower = trimmed.to_ascii_lowercase();
+    /// Read-only speculative Early Start preview for partial voice transcripts:
+    /// detects an allowlisted safe app name (e.g. `"open notepad and ..."`) and records it
+    /// as a read-only preview without executing any side effects (`VoicePartial` invariant).
+    pub fn prepare_early_start_partial(&self, partial: &str) -> Option<String> {
+        const ALLOWLISTED_APPS: &[&str] = &[
+            "notepad",
+            "calculator",
+            "calc",
+            "chrome",
+            "edge",
+            "firefox",
+            "browser",
+            "explorer",
+            "settings",
+            "code",
+            "vscode",
+            "spotify",
+            "slack",
+            "teams",
+        ];
+        let lower = partial.trim().to_ascii_lowercase();
         let rest = lower
             .strip_prefix("open ")
-            .or_else(|| lower.strip_prefix("launch "));
-        let Some(rest) = rest else {
-            return Ok(None);
-        };
-        // Only trigger early start when followed by a clause connector ("and", "then", ",")
-        // indicating the user is still speaking a longer multi-step instruction.
+            .or_else(|| lower.strip_prefix("launch "))?;
         let sep_idx = rest
             .find(" and ")
             .or_else(|| rest.find(" then "))
-            .or_else(|| rest.find(','));
-        let Some(idx) = sep_idx else {
-            return Ok(None);
-        };
-        let app_name = rest[..idx].trim();
-        if app_name.is_empty() || app_name.len() > 40 {
-            return Ok(None);
+            .or_else(|| rest.find(','))?;
+        let app_name = rest[..sep_idx].trim();
+        if !ALLOWLISTED_APPS.contains(&app_name) {
+            return None;
         }
-        {
-            let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
-            if inner.early_started_app.as_deref() == Some(app_name) {
-                return Ok(None);
-            }
-            inner.early_started_app = Some(app_name.to_string());
+        let mut inner = self.inner.lock().ok()?;
+        if inner.early_started_app.as_deref() == Some(app_name) {
+            return None;
         }
-        let outcome = self.evaluate_and_execute(
-            Action::OpenApp {
-                app_id: app_name.to_string(),
-            },
-            source,
-            now_utc_secs,
-        )?;
-        match outcome {
-            ExecutionOutcome::Executed { .. } => Ok(Some(app_name.to_string())),
-            ExecutionOutcome::NeedsConfirmation(_) => Ok(None),
-        }
+        inner.early_started_app = Some(app_name.to_string());
+        Some(app_name.to_string())
     }
 
     /// Executes a full multimodal Observe -> Plan -> Act -> Verify loop (up to `max_steps` turns).
@@ -587,16 +633,29 @@ impl AgentEngine {
             return self.snapshot(now_utc_secs);
         }
 
+        if self
+            .active_run
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CoreError::EngineBusy);
+        }
+        let _run_guard = ActiveRunGuard(&self.active_run);
+        self.pause_requested.store(false, Ordering::SeqCst);
+
         {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+            // Validate transition legality before clearing any saved state.
+            let _ = transition(&inner.state, AgentEvent::StartPlanning)?;
             inner.paused_goal = None;
+            inner.pause_reason = None;
             inner.active_annotations.clear();
             inner.steering_queue.clear();
         }
 
         let bounded_steps = max_steps.clamp(1, MAX_MULTISTEP_TURNS);
         self.run_multistep_loop(
-            command_text.to_string(),
+            self.privacy.redact_text(command_text),
             source,
             now_utc_secs,
             bounded_steps,
@@ -642,7 +701,10 @@ impl AgentEngine {
             let ui_tree = self.platform.read_ui_tree(&self.privacy)?;
             // Fail-closed on sensitive banking/payment/password browser domains BEFORE capture/LLM.
             self.privacy
-                .check_domain_allowed(ui_tree.context.url_domain.as_deref())
+                .check_browser_domain_allowed(
+                    &ui_tree.context.process_path,
+                    ui_tree.context.url_domain.as_deref(),
+                )
                 .map_err(|e| CoreError::Platform(PlatformError::PrivacyBlocked(e)))?;
 
             on_progress(AgentProgressEvent::StepStarted {
@@ -744,10 +806,17 @@ impl AgentEngine {
                 return Err(CoreError::Cost(e));
             }
 
-            // Re-check generation after LLM returns in case human interrupted or nudged mouse.
-            if self.platform.current_generation() != gen_before_plan {
-                if max_steps > 1 {
-                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+            // Re-check generation / soft pause after LLM returns.
+            // Emergency kill-switch (`Interrupted`) MUST NEVER save a resumable `PausedGoal`.
+            let was_soft_pause = self.pause_requested.swap(false, Ordering::SeqCst);
+            if was_soft_pause || self.platform.current_generation() != gen_before_plan {
+                let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                let is_killed = matches!(inner.state, AgentState::Interrupted);
+                if was_soft_pause && !is_killed && max_steps > 1 {
+                    let pause_reason = inner
+                        .pause_reason
+                        .take()
+                        .unwrap_or_else(|| "Paused by human input".into());
                     inner.paused_goal = Some(PausedGoal {
                         goal: active_goal,
                         source,
@@ -755,19 +824,19 @@ impl AgentEngine {
                         remaining_steps: remaining,
                         last_dhash,
                         estimated_cost_per_step,
-                        reason: "Paused by human input".into(),
+                        reason: pause_reason.clone(),
                     });
                     if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
                         inner.state = next;
                     }
                     drop(inner);
                     on_progress(AgentProgressEvent::Paused {
-                        reason: "Paused by human input".into(),
+                        reason: pause_reason,
                         step: step_idx + 1,
                     });
                     return self.snapshot(now_utc_secs);
                 }
-                if let Ok(mut inner) = self.inner.lock() {
+                if !is_killed {
                     if let Ok(next) = transition(&inner.state, AgentEvent::GlobalKillSwitch) {
                         inner.state = next;
                     }
@@ -777,7 +846,15 @@ impl AgentEngine {
 
             let safe_reply = self.privacy.redact_text(&resp.assistant_reply);
             let actions = resp.all_actions();
-            let annotations = resp.annotations.clone();
+            let annotations: Vec<GuideAnnotation> = resp
+                .annotations
+                .iter()
+                .map(|a| {
+                    let mut cloned = a.clone();
+                    cloned.label = self.privacy.redact_text(&a.label);
+                    cloned
+                })
+                .collect();
 
             {
                 let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -809,8 +886,50 @@ impl AgentEngine {
             }
 
             for action in actions {
+                // Mid-batch soft-pause or emergency kill-switch check (strict TOCTOU barrier).
+                let mid_pause = self.pause_requested.swap(false, Ordering::SeqCst);
+                if mid_pause || self.platform.current_generation() != gen_before_plan {
+                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                    let is_killed = matches!(inner.state, AgentState::Interrupted);
+                    if mid_pause && !is_killed && max_steps > 1 {
+                        let pause_reason = inner
+                            .pause_reason
+                            .take()
+                            .unwrap_or_else(|| "Paused by human input".into());
+                        inner.paused_goal = Some(PausedGoal {
+                            goal: active_goal,
+                            source,
+                            step_history,
+                            remaining_steps: remaining.saturating_sub(1).max(1),
+                            last_dhash,
+                            estimated_cost_per_step,
+                            reason: pause_reason.clone(),
+                        });
+                        if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
+                            inner.state = next;
+                        }
+                        drop(inner);
+                        on_progress(AgentProgressEvent::Paused {
+                            reason: pause_reason,
+                            step: step_idx + 1,
+                        });
+                        return self.snapshot(now_utc_secs);
+                    }
+                    return Err(CoreError::Platform(
+                        PlatformError::InterruptedStaleGeneration {
+                            expected: gen_before_plan,
+                            current: self.platform.current_generation(),
+                        },
+                    ));
+                }
+
                 let kind_name = action.kind_name();
-                match self.evaluate_and_execute(action, source, now_utc_secs)? {
+                match self.evaluate_and_execute_with_gen(
+                    action,
+                    source,
+                    now_utc_secs,
+                    Some(gen_before_plan),
+                )? {
                     ExecutionOutcome::Executed { .. } => {
                         steps_executed += 1;
                         on_progress(AgentProgressEvent::ActionExecuted {
@@ -862,6 +981,16 @@ impl AgentEngine {
         source: TriggerSource,
         now_utc_secs: u64,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.evaluate_and_execute_with_gen(action, source, now_utc_secs, None)
+    }
+
+    fn evaluate_and_execute_with_gen(
+        &self,
+        action: Action,
+        source: TriggerSource,
+        now_utc_secs: u64,
+        expected_gen: Option<u64>,
+    ) -> Result<ExecutionOutcome, CoreError> {
         let ctx = match self.platform.active_target_context() {
             Ok(c) => c,
             Err(e) => {
@@ -869,7 +998,28 @@ impl AgentEngine {
                 return Err(CoreError::Platform(e));
             }
         };
-        let gen_id = self.platform.current_generation();
+        if let Err(e) = self
+            .privacy
+            .check_browser_domain_allowed(&ctx.process_path, ctx.url_domain.as_deref())
+        {
+            self.transition_on_plan_failure(self.privacy.redact_text(&e.to_string()));
+            return Err(CoreError::Platform(PlatformError::PrivacyBlocked(e)));
+        }
+        let gen_id = match expected_gen {
+            Some(expected) => {
+                let actual = self.platform.current_generation();
+                if actual != expected {
+                    return Err(CoreError::Platform(
+                        PlatformError::InterruptedStaleGeneration {
+                            expected,
+                            current: actual,
+                        },
+                    ));
+                }
+                expected
+            }
+            None => self.platform.current_generation(),
+        };
         let decision = match self.gate.evaluate(action, &ctx, source, now_utc_secs) {
             Ok(d) => d,
             Err(e) => {
@@ -1043,6 +1193,7 @@ impl AgentEngine {
     }
 
     pub fn global_kill_switch(&self) {
+        self.pause_requested.store(false, Ordering::SeqCst);
         let _ = self
             .platform
             .handle_observed_input(ObservedInputEvent::DoubleEscape { tag: None });
@@ -1051,6 +1202,11 @@ impl AgentEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.pending_confirmation = None;
             inner.partial_preview = None;
+            inner.paused_goal = None;
+            inner.pause_reason = None;
+            inner.steering_queue.clear();
+            inner.active_annotations.clear();
+            inner.early_started_app = None;
             inner.state = AgentState::Interrupted;
         }
     }

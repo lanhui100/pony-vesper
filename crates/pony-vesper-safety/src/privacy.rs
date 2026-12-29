@@ -172,6 +172,9 @@ impl Default for PrivacyShield {
                 "cmbchina.com".into(),
                 "alipay.com".into(),
                 "pay.weixin.qq.com".into(),
+                "accounts.google.com".into(),
+                "mail.google.com".into(),
+                "outlook.live.com".into(),
             ],
             env_whitelist: vec![
                 "PATH".into(),
@@ -253,37 +256,115 @@ impl PrivacyShield {
         Ok(())
     }
 
+    /// Normalizes a domain or URL string into a bare lowercase hostname:
+    /// strips scheme (`http://`/`https://`), userinfo (`user@`), path/query/fragment,
+    /// port (`:443`), brackets, whitespace, and trailing dots.
+    fn normalize_domain_host(raw: &str) -> String {
+        let mut s = raw.trim();
+        if let Some((_, rest)) = s.split_once("://") {
+            s = rest;
+        }
+        // Strip path, query, fragment
+        if let Some(idx) = s.find(['/', '?', '#']) {
+            s = &s[..idx];
+        }
+        // Strip userinfo (user:pass@host)
+        if let Some((_, host)) = s.rsplit_once('@') {
+            s = host;
+        }
+        // Strip port (handling bracketed IPv6 or host:port)
+        if let Some(stripped) = s.strip_prefix('[') {
+            if let Some(end) = stripped.find(']') {
+                s = &stripped[..end];
+            }
+        } else if let Some((host, _port)) = s.split_once(':') {
+            s = host;
+        }
+        s.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
     /// Add a custom browser domain to the fail-closed privacy exclusion list.
     pub fn exclude_domain(&mut self, domain: impl Into<String>) {
-        let normalized = domain
-            .into()
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let raw = domain.into();
+        let normalized = Self::normalize_domain_host(&raw);
         if !normalized.is_empty() && !self.excluded_domains.contains(&normalized) {
             self.excluded_domains.push(normalized);
         }
     }
 
-    /// Returns true if `domain` matches an excluded banking, payment, or password-manager domain
-    /// (exact match or strict subdomain suffix match).
+    /// Returns true if `domain` matches an excluded banking, payment, auth, or password-manager
+    /// domain (exact match, strict subdomain suffix match, or sensitive host prefix/label).
     pub fn is_sensitive_domain(&self, domain: &str) -> bool {
-        let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let d = Self::normalize_domain_host(domain);
         if d.is_empty() {
             return false;
         }
-        self.excluded_domains
+        if self
+            .excluded_domains
             .iter()
             .any(|blocked| d == *blocked || d.ends_with(&format!(".{blocked}")))
+        {
+            return true;
+        }
+        // Align with SafetyGate sensitive auth/payment/banking host labels.
+        d.split('.').any(|label| {
+            matches!(
+                label,
+                "login" | "signin" | "oauth" | "sso" | "billing" | "checkout" | "bank" | "banking"
+            )
+        })
+    }
+
+    /// Returns true if the process path belongs to a known desktop web browser.
+    pub fn is_browser_process(process_path: &str) -> bool {
+        let lower = process_path.trim().to_ascii_lowercase();
+        let basename = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+        let stem = basename.strip_suffix(".exe").unwrap_or(basename);
+        matches!(
+            stem,
+            "chrome"
+                | "chromium"
+                | "msedge"
+                | "firefox"
+                | "brave"
+                | "opera"
+                | "vivaldi"
+                | "safari"
+                | "arc"
+                | "zen"
+        )
     }
 
     /// Fail-closed check for an active browser domain (blocks capture & LLM upload on
-    /// banking, payment, or password-manager tabs).
+    /// banking, payment, auth, or password-manager tabs).
     pub fn check_domain_allowed(&self, domain: Option<&str>) -> Result<(), PrivacyError> {
         if let Some(d) = domain {
             if self.is_sensitive_domain(d) {
                 return Err(PrivacyError::ExcludedSensitiveProcess {
-                    reason: format!("sensitive browser domain '{d}'"),
+                    reason: format!(
+                        "sensitive browser domain '{}'",
+                        Self::normalize_domain_host(d)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail-closed browser check: if the active window is a web browser AND `url_domain`
+    /// is missing/empty (e.g. UIA address-bar unreadable or loading tab) OR sensitive,
+    /// deny capture and LLM upload.
+    pub fn check_browser_domain_allowed(
+        &self,
+        process_path: &str,
+        domain: Option<&str>,
+    ) -> Result<(), PrivacyError> {
+        self.check_domain_allowed(domain)?;
+        if Self::is_browser_process(process_path) {
+            let host = domain.map(Self::normalize_domain_host).unwrap_or_default();
+            if host.is_empty() {
+                return Err(PrivacyError::ExcludedSensitiveProcess {
+                    reason: "browser domain unavailable (fail-closed)".into(),
                 });
             }
         }

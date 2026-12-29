@@ -328,6 +328,10 @@ pub fn post_json_with_transient_retry<E: RawHttpExecutor>(
     loop {
         match executor.post_json(wire, cfg) {
             Ok(resp) => {
+                // Fail-closed immediately on any redirect or Location header before retrying.
+                if (300..=399).contains(&resp.status) || resp.location_header.is_some() {
+                    return Ok(resp);
+                }
                 let transient = matches!(resp.status, 429 | 502 | 503 | 504);
                 if transient && attempt < max_retries {
                     attempt += 1;
@@ -338,9 +342,10 @@ pub fn post_json_with_transient_retry<E: RawHttpExecutor>(
             }
             Err(LlmError::Transport(msg)) => {
                 let safe_msg = privacy.redact_text(&msg);
-                let retryable = safe_msg.contains("timed out")
-                    || safe_msg.contains("connection reset")
-                    || safe_msg.contains("temporarily unavailable");
+                let lower = safe_msg.to_ascii_lowercase();
+                let retryable = lower.contains("timed out")
+                    || lower.contains("connection reset")
+                    || lower.contains("temporarily unavailable");
                 if retryable && attempt < max_retries {
                     attempt += 1;
                     std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
@@ -353,28 +358,76 @@ pub fn post_json_with_transient_retry<E: RawHttpExecutor>(
     }
 }
 
+fn extract_balanced_json_object(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    let mut start_opt = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' if start_opt.is_some() => in_str = true,
+            b'{' => {
+                if start_opt.is_none() {
+                    start_opt = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = start_opt {
+                        return Some(&input[start..=idx]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_json_object_slice(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return Some(trimmed);
     }
-    // Check fenced ```json ... ``` or ``` ... ``` blocks.
+    // Check fenced ```json ... ``` or ``` ... ``` blocks (both multi-line and single-line).
     let mut rest = trimmed;
     while let Some(start_fence) = rest.find("```") {
         let after = &rest[start_fence + 3..];
-        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after[body_start..];
-        if let Some(end_fence) = body.find("```") {
-            let candidate = body[..end_fence].trim();
+        if let Some(end_fence) = after.find("```") {
+            let inside = &after[..end_fence];
+            let body = if let Some(nl) = inside.find('\n') {
+                &inside[nl + 1..]
+            } else {
+                inside
+            };
+            let candidate = body.trim();
             if candidate.starts_with('{') && candidate.ends_with('}') {
                 return Some(candidate);
             }
-            rest = &body[end_fence + 3..];
+            if let Some(balanced) = extract_balanced_json_object(candidate) {
+                return Some(balanced);
+            }
+            rest = &after[end_fence + 3..];
         } else {
             break;
         }
     }
-    None
+    // Fallback: extract first balanced top-level `{ ... }` object amidst unfenced prose.
+    extract_balanced_json_object(trimmed)
 }
 
 fn json_i32(v: &JsonValue) -> Option<i32> {

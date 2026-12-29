@@ -441,11 +441,8 @@ fn spawn_voice_capture_worker(
                         });
                         if let Some(engine) = engine_opt {
                             if !worker_busy.load(std::sync::atomic::Ordering::Acquire) {
-                                let _ = engine.try_early_start_partial(
-                                    &text,
-                                    pony_vesper_safety::TriggerSource::Voice,
-                                    now_utc_secs(),
-                                );
+                                // Strictly read-only speculative preview (never executes side effects).
+                                let _ = engine.prepare_early_start_partial(&text);
                             }
                         }
                     }
@@ -453,18 +450,34 @@ fn spawn_voice_capture_worker(
                         let now = now_utc_secs();
                         let prepared = controller.lock().ok().and_then(|mut ctrl| {
                             let engine = ctrl.engine_arc();
+                            let tts = ctrl.tts_arc();
                             ctrl.prepare_voice_final(&text, now)
-                                .map(|(cmd, src)| (engine, cmd, src))
+                                .map(|(cmd, src)| (engine, tts, cmd, src))
                         });
-                        if let Some((engine, cmd, src)) = prepared {
-                            if worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        if let Some((engine, tts, cmd, src)) = prepared {
+                            // Urgent "stop"/"cancel" must ALWAYS trigger kill-switch immediately,
+                            // never be swallowed into `steering_queue` while a goal is running.
+                            if engine.is_urgent_stop_command(&cmd) {
+                                engine.global_kill_switch();
+                                if let Ok(mut c) = controller.lock() {
+                                    let _ = c.refresh(now_utc_secs());
+                                }
+                            } else if worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
                                 engine.steer_active_goal(&cmd);
                             } else {
+                                struct BusyGuard(Arc<std::sync::atomic::AtomicBool>);
+                                impl Drop for BusyGuard {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                let guard = BusyGuard(Arc::clone(&worker_busy));
                                 let ctrl_bg = Arc::clone(&controller);
-                                let busy_bg = Arc::clone(&worker_busy);
-                                let _ = std::thread::Builder::new()
+                                let diag_bg = Arc::clone(&diagnostics);
+                                let spawn_res = std::thread::Builder::new()
                                     .name("vesper-voice-agent".into())
                                     .spawn(move || {
+                                        let _guard = guard;
                                         let ctrl_prog = Arc::clone(&ctrl_bg);
                                         let res = engine.run_multistep_goal(
                                             &cmd,
@@ -478,11 +491,27 @@ fn spawn_voice_capture_worker(
                                                 }
                                             },
                                         );
-                                        if let Ok(mut c) = ctrl_bg.lock() {
-                                            c.finish_multistep_result(res, true, now_utc_secs());
+                                        let speak_opt = ctrl_bg.lock().ok().and_then(|mut c| {
+                                            c.finish_multistep_result(res, true, now_utc_secs())
+                                        });
+                                        // Speak via TTS outside the `UiController` mutex lock.
+                                        if let Some(reply) = speak_opt {
+                                            if let Err(err) = tts.speak(&reply) {
+                                                diag_bg.emit(
+                                                    DiagLevel::Warn,
+                                                    "pony-vesper-ui",
+                                                    &format!("TTS speak failed: {err}"),
+                                                );
+                                            }
                                         }
-                                        busy_bg.store(false, std::sync::atomic::Ordering::Release);
                                     });
+                                if let Err(err) = spawn_res {
+                                    diagnostics.emit(
+                                        DiagLevel::Warn,
+                                        "pony-vesper-voice",
+                                        &format!("failed to spawn voice agent worker: {err}"),
+                                    );
+                                }
                             }
                         }
                     }

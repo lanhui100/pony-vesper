@@ -92,8 +92,9 @@ impl EncodedVisionFrame {
     /// Maps a rectangle `(x, y, w, h)` in resized image space back to physical desktop coordinates.
     pub fn map_rect_to_desktop(&self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32, u32, u32) {
         let (x0, y0) = self.map_point_to_desktop(x, y);
-        let (x1, y1) =
-            self.map_point_to_desktop(x.saturating_add(w as i32), y.saturating_add(h as i32));
+        let wi = i32::try_from(w).unwrap_or(i32::MAX);
+        let hi = i32::try_from(h).unwrap_or(i32::MAX);
+        let (x1, y1) = self.map_point_to_desktop(x.saturating_add(wi), y.saturating_add(hi));
         (
             x0,
             y0,
@@ -287,7 +288,7 @@ pub fn encode_screenshot_for_llm(
     let dhash = compute_frame_dhash(buf)?;
     let (w, h, rgb) = downscale_to_rgb24(buf, mode.max_edge())?;
     let png = encode_png_rgb24(w, h, &rgb);
-    if png.len() > MAX_ENCODED_PNG_BYTES {
+    if png.len() > MAX_ENCODED_PNG_BYTES && mode.max_edge() > 768 {
         // Fallback: retry at smaller 768px max edge so large noisy screenshots never blow up budget.
         let (sw, sh, srgb) = downscale_to_rgb24(buf, 768)?;
         let spng = encode_png_rgb24(sw, sh, &srgb);
@@ -584,7 +585,7 @@ fn zlib_compress_fixed_huffman(data: &[u8]) -> Vec<u8> {
             let h = (((usize::from(data[pos]) << 10)
                 ^ (usize::from(data[pos + 1]) << 5)
                 ^ usize::from(data[pos + 2]))
-                * 2654435761usize)
+            .wrapping_mul(2654435761usize))
                 >> (usize::BITS as usize - HASH_BITS);
             let prev = head[h];
             head[h] = pos as u32;
@@ -655,7 +656,7 @@ fn zlib_compress_fixed_huffman(data: &[u8]) -> Vec<u8> {
                 let h = (((usize::from(data[pos]) << 10)
                     ^ (usize::from(data[pos + 1]) << 5)
                     ^ usize::from(data[pos + 2]))
-                    * 2654435761usize)
+                .wrapping_mul(2654435761usize))
                     >> (usize::BITS as usize - HASH_BITS);
                 head[h] = pos as u32;
                 pos += 1;

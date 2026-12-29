@@ -481,24 +481,18 @@ mod tests {
             transport.clone(),
         );
 
-        // Early Start on partial voice prefix
-        let launched = engine
-            .try_early_start_partial(
-                "open notepad and write hello",
-                TriggerSource::VoiceFinal,
-                1_000,
-            )
-            .unwrap();
-        assert_eq!(launched.as_deref(), Some("notepad"));
-        // Duplicate partial must not re-launch
-        let dup = engine
-            .try_early_start_partial(
-                "open notepad and write hello world",
-                TriggerSource::VoiceFinal,
-                1_001,
-            )
-            .unwrap();
+        // Read-only Early Start preview on allowlisted partial voice prefix (never executes side effects)
+        let preview = engine.prepare_early_start_partial("open notepad and write hello");
+        assert_eq!(preview.as_deref(), Some("notepad"));
+        // Duplicate partial must not re-emit
+        let dup = engine.prepare_early_start_partial("open notepad and write hello world");
         assert_eq!(dup, None);
+        // Non-allowlisted shell must be rejected
+        assert_eq!(
+            engine.prepare_early_start_partial("open powershell and run whoami"),
+            None
+        );
+        assert!(engine.is_urgent_stop_command("stop"));
 
         // Multi-step goal with mid-task steering injected on step 1
         let mut events = Vec::new();
@@ -529,5 +523,32 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn phase1_audit_regressions_domain_pause_kill_and_unfenced_json() {
+        let shield = PrivacyShield::default();
+        // Port, scheme, userinfo, and auth-label normalization
+        assert!(shield.is_sensitive_domain("https://user@PayPal.com:443/checkout?a=1"));
+        assert!(shield.is_sensitive_domain("login.example.com."));
+        assert!(shield
+            .check_browser_domain_allowed(r"C:\Program Files\Google\Chrome\chrome.exe", None)
+            .is_err());
+        assert!(shield
+            .check_browser_domain_allowed(
+                r"C:\Program Files\Google\Chrome\chrome.exe",
+                Some("docs.rs")
+            )
+            .is_ok());
+
+        // Unfenced prose around JSON still parses actions & annotations
+        let resp = parse_structured_plan_response(
+            "Sure! Here is the plan: {\"reply\":\"Click button\",\"done\":false,\"actions\":[{\"type\":\"scroll\",\"dx\":0,\"dy\":-3}]} Thanks!",
+            None,
+            &shield,
+        );
+        assert_eq!(resp.assistant_reply, "Click button");
+        assert!(!resp.done);
+        assert_eq!(resp.proposed_actions.len(), 1);
     }
 }
