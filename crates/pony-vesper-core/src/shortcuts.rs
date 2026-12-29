@@ -181,10 +181,7 @@ pub fn is_valid_open_target(raw: &str) -> bool {
         let host = rest.split('/').next().unwrap_or("");
         return !host.is_empty() && !host.starts_with('.');
     }
-    if target.contains(':') || target.contains('/') || target.contains('\\') {
-        return false;
-    }
-    true
+    !(target.contains(':') || target.contains('/') || target.contains('\\'))
 }
 
 fn normalize_mod_token(raw: &str) -> String {

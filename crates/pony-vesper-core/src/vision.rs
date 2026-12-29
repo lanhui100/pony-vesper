@@ -198,7 +198,7 @@ pub fn downscale_to_rgb24(
 
     let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
     if dst_w == orig_w && dst_h == orig_h {
-        for px in buf.rgba.chunks_exact(4) {
+        for px in buf.rgba.as_chunks::<4>().0 {
             rgb.push(px[0]);
             rgb.push(px[1]);
             rgb.push(px[2]);
@@ -359,15 +359,14 @@ pub fn encode_closeup_for_llm(
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for c in &mut chunks {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for c in chunks {
         let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
         out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
         out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
         out.push(TABLE[(n & 0x3f) as usize] as char);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = u32::from(rem[0]) << 16;
@@ -788,7 +787,7 @@ mod tests {
     #[test]
     fn encode_closeup_for_llm_crops_and_maps_desktop_coords() {
         let mut rgba = vec![0u8; 100 * 100 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 64;
             px[1] = 128;
             px[2] = 192;
