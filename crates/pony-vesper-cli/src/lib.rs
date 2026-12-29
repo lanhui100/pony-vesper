@@ -8,24 +8,28 @@
 //! - Zero `std::env` reads, zero global logging/runtime initialization, zero `process::exit`,
 //!   and zero direct `stdout`/`stderr` writes.
 
+pub mod config_store;
+pub mod http_llm;
+
 #[cfg(feature = "self-update")]
 pub mod self_update;
 
 use std::fmt;
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pony_vesper_core::{
-    AgentEngine, CostError, CostGuard, LlmPlanResponse, LlmProviderKind, MockLlmTransport,
-    ProviderConfig,
-};
+use pony_vesper_core::{AgentEngine, CostError, CostGuard, LlmProviderKind, ProviderConfig};
+#[cfg(not(feature = "http-llm"))]
+use pony_vesper_core::{LlmPlanResponse, MockLlmTransport};
 use pony_vesper_mcp::McpServer;
 use pony_vesper_platform::{
     overlay_policy_for, MockOverlayWindow, MockPlatformDriver, MockTrayAdapter, OsBackendKind,
 };
 use pony_vesper_safety::{
-    DiagnosticsSink, NoopDiagnosticsSink, PrivacyShield, Redacted, SafetyGate, ShutdownToken,
+    DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, PrivacyShield, Redacted, SafetyGate,
+    ShutdownToken,
 };
 use pony_vesper_ui::{HudViewModel, UiController, UiError};
 use pony_vesper_voice::{MockTts, VoiceConfig, VoiceController};
@@ -43,6 +47,8 @@ pub struct AppConfig {
     pub voice: VoiceConfig,
     pub os_backend: OsBackendKind,
     pub diagnostics: Arc<dyn DiagnosticsSink>,
+    /// Optional path for persisting non-secret `SettingsDraft` values (never API keys).
+    pub config_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -55,6 +61,7 @@ impl fmt::Debug for AppConfig {
             .field("provider", &self.provider)
             .field("voice", &self.voice)
             .field("os_backend", &self.os_backend)
+            .field("config_path", &self.config_path)
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +85,7 @@ impl Default for AppConfig {
             voice: VoiceConfig::default(),
             os_backend: OsBackendKind::Headless,
             diagnostics: Arc::new(NoopDiagnosticsSink),
+            config_path: None,
         }
     }
 }
@@ -168,18 +176,31 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
         CostGuard::new(config.daily_budget_micros, now_secs, None)?
             .with_diagnostics(config.diagnostics.clone()),
     );
-    let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
-        assistant_reply: "Ready (offline mock transport)".into(),
-        proposed_action: None,
-        actual_cost_micros: Some(0),
-    }));
+    let shared_provider = Arc::new(Mutex::new(config.provider.clone()));
 
-    Ok(Arc::new(AgentEngine::new(
+    #[cfg(feature = "http-llm")]
+    let llm: Arc<dyn pony_vesper_core::LlmTransport> =
+        Arc::new(http_llm::DynamicHttpLlmTransport::new(
+            Arc::clone(&shared_provider),
+            pony_vesper_core::HttpTransportConfig::default(),
+            Arc::clone(&privacy),
+            http_llm::UreqHttpExecutor::new(),
+        ));
+
+    #[cfg(not(feature = "http-llm"))]
+    let llm: Arc<dyn pony_vesper_core::LlmTransport> =
+        Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "Ready (offline mock transport)".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+        }));
+
+    Ok(Arc::new(AgentEngine::new_with_shared_config(
         gate,
         privacy,
         platform,
         cost,
-        config.provider.clone(),
+        shared_provider,
         llm,
     )))
 }
@@ -203,6 +224,7 @@ pub fn run_mcp<R: BufRead, W: Write>(
         voice: config.voice.clone(),
         os_backend: config.os_backend,
         diagnostics: config.diagnostics.clone(),
+        config_path: None,
     };
 
     let engine = build_engine(&mcp_cfg, now_secs())?;
@@ -225,8 +247,20 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     ));
     let tray = Arc::new(MockTrayAdapter::new(true));
 
-    let controller = UiController::new(engine, voice, tts, overlay, tray)?
+    let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
         .with_diagnostics(config.diagnostics.clone());
+    if let Some(save_path) = config.config_path.clone() {
+        let diag = config.diagnostics.clone();
+        controller = controller.with_settings_callback(Arc::new(move |draft| {
+            if let Err(e) = config_store::save_settings(&save_path, draft) {
+                diag.emit(
+                    DiagLevel::Warn,
+                    "pony-vesper-cli",
+                    &format!("failed to persist settings: {e}"),
+                );
+            }
+        }));
+    }
     Ok(controller)
 }
 
@@ -358,6 +392,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pony_vesper_ui::{HudCommand, SettingsDraft};
 
     #[cfg(feature = "cli")]
     #[test]
@@ -392,5 +427,48 @@ mod tests {
             output.is_empty(),
             "cancelled shutdown token must exit before processing frames"
         );
+    }
+
+    #[test]
+    fn hud_controller_persists_non_secret_settings_via_config_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "pony_vesper_hud_persist_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg = AppConfig {
+            has_interactive_ui: true,
+            config_path: Some(path.clone()),
+            ..AppConfig::default()
+        };
+        let mut ui = build_hud_controller(&cfg, 1_000).unwrap_or_else(|e| panic!("init: {e}"));
+        let draft = SettingsDraft {
+            endpoint_url: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 9_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 60,
+        };
+        let _ = ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: draft.clone(),
+                    new_api_key: Some(Redacted::new("sk-proj-never-written-123456".into())),
+                },
+                1_001,
+            )
+            .unwrap_or_else(|e| panic!("apply settings: {e}"));
+
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read: {e}"));
+        assert!(!raw.contains("never-written-123456"));
+        let loaded = config_store::load_settings(&path)
+            .unwrap_or_else(|e| panic!("load: {e}"))
+            .unwrap_or_else(|| panic!("expected saved settings"));
+        assert_eq!(loaded, draft);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

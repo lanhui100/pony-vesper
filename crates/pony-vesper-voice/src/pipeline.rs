@@ -92,6 +92,15 @@ impl VoiceController {
         self.state
     }
 
+    pub fn config(&self) -> &VoiceConfig {
+        &self.cfg
+    }
+
+    pub fn update_config(&mut self, wake_word: String, sleep_timeout_secs: u64) {
+        self.cfg.wake_word = wake_word;
+        self.cfg.sleep_timeout_secs = sleep_timeout_secs;
+    }
+
     pub fn mute(&mut self) {
         self.state = VoiceState::Muted;
     }

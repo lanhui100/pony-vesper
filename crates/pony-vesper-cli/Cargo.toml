@@ -15,13 +15,20 @@ name = "pony-vesper"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "pony-vesper-desktop"
+path = "src/desktop_main.rs"
+required-features = ["cli", "gpui-native"]
+
 [features]
 default = ["cli"]
 cli = []
 gpui-native = ["pony-vesper-ui/gpui-native"]
 os-native = ["pony-vesper-platform/os-native"]
-# 自动检查更新：HTTPS 抓取 latest.json（唯一引入外部 crate 的可选面，默认构建仍纯 std）。
+# 自动检查更新：HTTPS 抓取 latest.json（可选外部依赖，默认构建仍纯 std）。
 self-update = ["dep:ureq"]
+# 真实 HTTPS LLM 传输（复用锁定的 ureq 2.x + rustls，默认构建仍纯 std）。
+http-llm = ["dep:ureq"]
 
 [dependencies]
 pony-vesper-safety.workspace = true

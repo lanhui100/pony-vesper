@@ -1,0 +1,117 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+use pony_vesper_cli::{
+    config_store::{apply_settings_draft_to_config, default_config_path_from, load_settings},
+    now_utc_secs, run_hud, AppConfig,
+};
+use pony_vesper_core::{LlmProviderKind, SecretKeyId};
+use pony_vesper_platform::detect_os_backend_from;
+use pony_vesper_safety::{DiagLevel, DiagnosticsSink, PrivacyShield, Redacted, ShutdownToken};
+use std::{fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
+
+/// Redacting diagnostics sink that appends to a temp log file so fatal startup or window-open
+/// errors remain observable under Windows `windows_subsystem = "windows"` without panicking.
+struct DesktopLogSink {
+    log_path: PathBuf,
+    privacy: PrivacyShield,
+}
+
+impl DesktopLogSink {
+    fn new() -> Self {
+        Self {
+            log_path: std::env::temp_dir().join("pony-vesper-desktop.log"),
+            privacy: PrivacyShield::default(),
+        }
+    }
+}
+
+impl DiagnosticsSink for DesktopLogSink {
+    fn emit(&self, lvl: DiagLevel, tgt: &'static str, msg: &str) {
+        let safe = self.privacy.redact_text(msg);
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            let _ = writeln!(file, "[{tgt}][{lvl:?}] {safe}");
+        }
+        #[cfg(debug_assertions)]
+        eprintln!("[{tgt}][{lvl:?}] {safe}");
+    }
+}
+
+fn read_non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_api_key_for(kind: LlmProviderKind) -> String {
+    SecretKeyId::LlmApiKey(kind)
+        .env_var_name()
+        .ok()
+        .as_deref()
+        .and_then(read_non_empty_env)
+        .or_else(|| read_non_empty_env("PONY_VESPER_API_KEY"))
+        .unwrap_or_default()
+}
+
+fn main() -> ExitCode {
+    let (wl, x11) = (
+        read_non_empty_env("WAYLAND_DISPLAY"),
+        read_non_empty_env("DISPLAY"),
+    );
+    let sink = Arc::new(DesktopLogSink::new());
+    let appdata = if cfg!(windows) {
+        read_non_empty_env("APPDATA")
+    } else {
+        None
+    };
+    let config_path = default_config_path_from(
+        appdata.as_deref(),
+        read_non_empty_env("XDG_CONFIG_HOME").as_deref(),
+        read_non_empty_env("HOME").as_deref(),
+    );
+
+    let mut cfg = AppConfig {
+        session_id: format!("pony-vesper-desktop-pid-{}", std::process::id()),
+        has_interactive_ui: true,
+        os_backend: detect_os_backend_from(wl.as_deref(), x11.as_deref()),
+        diagnostics: sink.clone(),
+        config_path: config_path.clone(),
+        ..AppConfig::default()
+    };
+
+    if let Some(ref path) = config_path {
+        match load_settings(path) {
+            Ok(Some(draft)) => apply_settings_draft_to_config(&mut cfg, draft),
+            Ok(None) => {}
+            Err(e) => sink.emit(
+                DiagLevel::Warn,
+                "pony-vesper-desktop",
+                &format!("ignoring invalid persisted settings, using defaults: {e}"),
+            ),
+        }
+    }
+
+    let key = resolve_api_key_for(cfg.provider.kind);
+    cfg.provider.api_key = Redacted::new(key);
+
+    let stop = ShutdownToken::new();
+    match run_hud(&cfg, &stop, now_utc_secs()) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            sink.emit(
+                DiagLevel::Error,
+                "pony-vesper-desktop",
+                &format!("startup failed: {e}"),
+            );
+            ExitCode::FAILURE
+        }
+    }
+}

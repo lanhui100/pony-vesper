@@ -41,9 +41,9 @@ jobs:
       # Optional self-update feature is built by the release pipeline; keep its
       # lints honest here so it cannot rot between releases. Linux-only to avoid
       # paying for the rustls/ureq build on every matrix leg.
-      - name: Run Clippy on self-update feature with -D warnings
+      - name: Run Clippy on self-update and http-llm features with -D warnings
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy -p pony-vesper-cli --features self-update --all-targets --locked -- -D warnings
+        run: cargo clippy -p pony-vesper-cli --features self-update,http-llm --all-targets --locked -- -D warnings
       - name: Verify embeddable library build (--no-default-features)
         run: cargo check -p pony-vesper-cli --lib --no-default-features --locked
       - name: Smoke-test headless MCP stdio JSONL purity
@@ -85,7 +85,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
       - name: Check GPUI 0.3.0 + OS native features on pony-vesper-cli
-        run: cargo check -p pony-vesper-cli --features gpui-native,os-native --locked
+        run: cargo check -p pony-vesper-cli --features gpui-native,os-native,http-llm --locked
 
   lint-workflows-and-scripts:
     name: Workflow & gate script lint

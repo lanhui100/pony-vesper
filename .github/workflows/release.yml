@@ -1,6 +1,6 @@
 name: Release
 
-# Windows x64 发版。产物 = pony-vesper.exe(含 GPUI HUD + self-update) zip + latest.json。
+# Windows x64 发版。产物 = pony-vesper-desktop.exe(GUI) + pony-vesper.exe(CLI/MCP + self-update) zip + latest.json。
 # 分发主镜像 = MinIO（preflight 硬要求 MINIO secrets），GitHub Release = 兜底通道；
 # 客户端按 UPDATE_ENDPOINTS 顺序先拉镜像 latest.json，失败才回退 GitHub。
 
@@ -158,8 +158,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary (GPUI HUD + self-update)
-        run: cargo build --release --locked -p pony-vesper-cli --features gpui-native,os-native,self-update
+      - name: Build release binary (GPUI HUD + HTTP LLM + self-update)
+        run: cargo build --release --locked -p pony-vesper-cli --features cli,gpui-native,os-native,self-update,http-llm
 
       - name: Smoke-test built binary version
         shell: pwsh
@@ -180,7 +180,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $asset = "pony-vesper_${env:VER}_x64.zip"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target\release\pony-vesper.exe, README.md -DestinationPath "dist\$asset" -Force
+          if (-not (Test-Path target\release\pony-vesper-desktop.exe)) { throw "missing target\release\pony-vesper-desktop.exe" }
+          Compress-Archive -Path target\release\pony-vesper-desktop.exe, target\release\pony-vesper.exe, README.md -DestinationPath "dist\$asset" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "dist\$asset").Hash.ToLower()
           $size = (Get-Item "dist\$asset").Length
           "$hash  $asset" | Set-Content -NoNewline -Encoding ascii "dist\$asset.sha256"
