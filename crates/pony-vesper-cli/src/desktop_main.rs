@@ -6,15 +6,19 @@
 
 use pony_vesper_cli::{
     config_store::{apply_settings_draft_to_config, default_config_path_from, load_settings},
-    http_asr::AsrConfig,
     now_utc_secs, run_hud, AppConfig,
 };
 use pony_vesper_core::{LlmProviderKind, SecretKeyId};
-use pony_vesper_platform::{
-    detect_os_backend_from, CAPTURE_SAMPLE_RATE_HZ, SAFE_CHILD_ENV_ALLOWLIST,
-};
+use pony_vesper_platform::{detect_os_backend_from, SAFE_CHILD_ENV_ALLOWLIST};
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, PrivacyShield, Redacted, ShutdownToken};
-use std::{fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
+use pony_vesper_voice::{discover_tinyasr_in_dir, TinyAsrConfig};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 /// Redacting diagnostics sink that appends to a temp log file so fatal startup or window-open
 /// errors remain observable under Windows `windows_subsystem = "windows"` without panicking.
@@ -74,18 +78,25 @@ fn resolve_api_key_for(kind: LlmProviderKind) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_asr_config() -> Option<AsrConfig> {
-    let endpoint_url = read_non_empty_env("PONY_VESPER_ASR_ENDPOINT")?;
-    let model = read_non_empty_env("PONY_VESPER_ASR_MODEL").unwrap_or_else(|| "whisper-1".into());
-    let key = read_non_empty_env("PONY_VESPER_ASR_API_KEY")
-        .or_else(|| read_non_empty_env("PONY_VESPER_OPENAI_API_KEY"))
-        .unwrap_or_default();
-    Some(AsrConfig {
-        endpoint_url,
-        model,
-        api_key: Redacted::new(key),
-        sample_rate_hz: CAPTURE_SAMPLE_RATE_HZ,
-    })
+fn resolve_tinyasr_config(config_path: Option<&Path>) -> Option<TinyAsrConfig> {
+    let language = read_non_empty_env("PONY_VESPER_TINYASR_LANG");
+    if let (Some(asr_model_path), Some(vad_model_path)) = (
+        read_non_empty_env("PONY_VESPER_TINYASR_MODEL"),
+        read_non_empty_env("PONY_VESPER_TINYASR_VAD"),
+    ) {
+        return Some(TinyAsrConfig {
+            asr_model_path: PathBuf::from(asr_model_path),
+            vad_model_path: PathBuf::from(vad_model_path),
+            language,
+        });
+    }
+    if let Some(models_dir) = read_non_empty_env("PONY_VESPER_TINYASR_DIR") {
+        if let Some(found) = discover_tinyasr_in_dir(&PathBuf::from(models_dir), language.clone()) {
+            return Some(found);
+        }
+    }
+    let parent = config_path.and_then(Path::parent)?;
+    discover_tinyasr_in_dir(&parent.join("models"), language)
 }
 
 fn main() -> ExitCode {
@@ -112,7 +123,7 @@ fn main() -> ExitCode {
         diagnostics: sink.clone(),
         config_path: config_path.clone(),
         safe_child_env: collect_safe_child_env(),
-        asr: resolve_asr_config(),
+        tinyasr: resolve_tinyasr_config(config_path.as_deref()),
         ..AppConfig::default()
     };
 

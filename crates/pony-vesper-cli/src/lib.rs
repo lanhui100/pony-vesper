@@ -9,7 +9,6 @@
 //!   and zero direct `stdout`/`stderr` writes.
 
 pub mod config_store;
-pub mod http_asr;
 pub mod http_llm;
 
 #[cfg(feature = "self-update")]
@@ -41,9 +40,7 @@ use pony_vesper_ui::{HudViewModel, UiController, UiError};
 use pony_vesper_voice::MockTts;
 #[cfg(feature = "os-native")]
 use pony_vesper_voice::NativeTtsEngine;
-use pony_vesper_voice::{TtsEngine, VoiceConfig, VoiceController};
-
-use crate::http_asr::AsrConfig;
+use pony_vesper_voice::{TinyAsrConfig, TtsEngine, VoiceConfig, VoiceController};
 
 pub const DEFAULT_DAILY_BUDGET_MICROS: u64 = 5_000_000; // $5.00/day
 pub const DEFAULT_CONFIRMATION_TTL_SECS: u64 = 30;
@@ -62,8 +59,8 @@ pub struct AppConfig {
     pub config_path: Option<PathBuf>,
     /// Pre-filtered non-secret environment variables safe to forward to OS child processes.
     pub safe_child_env: Vec<(String, String)>,
-    /// Optional Whisper-compatible HTTP ASR endpoint for live microphone voice capture.
-    pub asr: Option<AsrConfig>,
+    /// Optional local TinyASR model/VAD paths for CPU-only offline microphone transcription.
+    pub tinyasr: Option<TinyAsrConfig>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -77,7 +74,7 @@ impl fmt::Debug for AppConfig {
             .field("voice", &self.voice)
             .field("os_backend", &self.os_backend)
             .field("config_path", &self.config_path)
-            .field("asr", &self.asr)
+            .field("tinyasr", &self.tinyasr)
             .finish_non_exhaustive()
     }
 }
@@ -103,7 +100,7 @@ impl Default for AppConfig {
             diagnostics: Arc::new(NoopDiagnosticsSink),
             config_path: None,
             safe_child_env: Vec::new(),
-            asr: None,
+            tinyasr: None,
         }
     }
 }
@@ -251,7 +248,7 @@ pub fn run_mcp<R: BufRead, W: Write>(
         diagnostics: config.diagnostics.clone(),
         config_path: None,
         safe_child_env: config.safe_child_env.clone(),
-        asr: None,
+        tinyasr: None,
     };
 
     let engine = build_engine(&mcp_cfg, now_secs())?;
@@ -298,33 +295,34 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     Ok(controller)
 }
 
-#[cfg(all(feature = "gpui-native", feature = "os-native", feature = "http-llm"))]
+#[cfg(all(feature = "gpui-native", feature = "os-native", feature = "tinyasr"))]
 fn spawn_voice_capture_worker(
     controller: Arc<Mutex<UiController>>,
-    asr_cfg: AsrConfig,
+    tinyasr_cfg: TinyAsrConfig,
     safe_env: Vec<(String, String)>,
     diagnostics: Arc<dyn DiagnosticsSink>,
     shutdown: ShutdownToken,
 ) {
     use pony_vesper_platform::{NativeAudioInput, CAPTURE_FRAME_SAMPLES};
-    use pony_vesper_voice::{VadConfig, VoiceCaptureAccumulator, VoiceCaptureEvent, VoiceState};
-
-    let privacy = Arc::new(PrivacyShield::default());
-    let asr = match http_asr::HttpWhisperAsr::new(asr_cfg, privacy) {
-        Ok(client) => client,
-        Err(err) => {
-            diagnostics.emit(
-                DiagLevel::Warn,
-                "pony-vesper-voice",
-                &format!("voice ASR disabled: {err}"),
-            );
-            return;
-        }
+    use pony_vesper_voice::{
+        TinyAsrEngine, VadConfig, VoiceCaptureAccumulator, VoiceCaptureEvent, VoiceState,
     };
 
     let _ = std::thread::Builder::new()
         .name("pony-vesper-mic".into())
         .spawn(move || {
+            let asr = match TinyAsrEngine::load(&tinyasr_cfg) {
+                Ok(engine) => engine,
+                Err(err) => {
+                    diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-voice",
+                        &format!("TinyASR disabled: {err}"),
+                    );
+                    return;
+                }
+            };
+
             let mut mic = match NativeAudioInput::open_default(&safe_env) {
                 Ok(m) => m,
                 Err(err) => {
@@ -387,7 +385,7 @@ fn spawn_voice_capture_worker(
                         diagnostics.emit(
                             DiagLevel::Warn,
                             "pony-vesper-voice",
-                            &format!("ASR transcription error: {err}"),
+                            &format!("TinyASR transcription error: {err}"),
                         );
                     }
                 }
@@ -409,11 +407,11 @@ pub fn run_hud(
     #[cfg(feature = "gpui-native")]
     if !shutdown.is_cancelled() {
         let shared = Arc::new(std::sync::Mutex::new(controller));
-        #[cfg(all(feature = "os-native", feature = "http-llm"))]
-        if let Some(ref asr_cfg) = config.asr {
+        #[cfg(all(feature = "os-native", feature = "tinyasr"))]
+        if let Some(ref tinyasr_cfg) = config.tinyasr {
             spawn_voice_capture_worker(
                 Arc::clone(&shared),
-                asr_cfg.clone(),
+                tinyasr_cfg.clone(),
                 config.safe_child_env.clone(),
                 config.diagnostics.clone(),
                 shutdown.clone(),

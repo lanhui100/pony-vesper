@@ -25,6 +25,7 @@ default = ["cli"]
 cli = []
 gpui-native = ["pony-vesper-ui/gpui-native"]
 os-native = ["pony-vesper-platform/os-native"]
+tinyasr = ["pony-vesper-voice/tinyasr"]
 # 自动检查更新：HTTPS 抓取 latest.json（可选外部依赖，默认构建仍纯 std）。
 self-update = ["dep:ureq"]
 # 真实 HTTPS LLM 传输（复用锁定的 ureq 2.x + rustls，默认构建仍纯 std）。

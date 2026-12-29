@@ -31,7 +31,7 @@ pony-vesper-safety
 
 ## Toolchain Requirements (MSRV)
 - **Offline Pure-`std` Workspace (`default` features)**: `rustc >= 1.91` (zero external crates, zero GPU required).
-- **Desktop Native HUD (`gpui-native,os-native`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.
+- **Desktop Native HUD (`gpui-native,os-native,tinyasr`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.
 
 ## Quick Start
 
@@ -61,13 +61,13 @@ Example MCP client configuration (Claude Desktop / Cursor):
 }
 ```
 
-### 3. Build Native Desktop App with GPUI `=0.3.0` (`rustc >= 1.95`)
+### 3. Build Native Desktop App with GPUI `=0.3.0` + Local TinyASR (`rustc >= 1.95`)
 ```bash
-cargo build --release -p pony-vesper-cli --features gpui-native,os-native,http-llm
+cargo build --release -p pony-vesper-cli --features gpui-native,os-native,http-llm,tinyasr
 ./target/release/pony-vesper-desktop
 ```
 - `pony-vesper-desktop` (`windows_subsystem = "windows"` on Windows release builds) opens the normal GPUI desktop window without spawning a console window.
 - `pony-vesper` remains the console CLI/MCP binary (`--hud`, `--mcp`, `--check-update`, `--version`).
 - Non-secret desktop settings (endpoint, model, ZDR toggle, daily budget, wake word, sleep timeout) persist to `%APPDATA%\pony-vesper\settings.json` (Windows) or `$XDG_CONFIG_HOME/pony-vesper/settings.json` / `$HOME/.config/pony-vesper/settings.json` (Unix); API keys stay in memory/env and are never written to disk.
 - Under `--features os-native`, `pony-vesper` uses `NativePlatformDriver` (Win32 `SendInput`/`BitBlt`/`GetForegroundWindow` on Windows, `osascript`/`screencapture` on macOS, `xdotool` on Linux), `NativeTtsEngine` (Windows SAPI5, macOS `say`, Linux `espeak-ng`/`espeak`/`spd-say` via stdin), and `NativeAudioInput` (WinMM `waveIn*` on Windows, `arecord`/`rec` on Unix).
-- Set `PONY_VESPER_ASR_ENDPOINT` (HTTPS or local loopback Whisper-compatible `/v1/audio/transcriptions`), plus optional `PONY_VESPER_ASR_MODEL` (default `whisper-1`) and `PONY_VESPER_ASR_API_KEY`, to enable live microphone capture -> VAD -> Whisper transcription in `pony-vesper-desktop`.
+- Under `--features tinyasr`, local CPU-only INT4 streaming ASR uses **Telegram TinyASR** (aligned with `pony-speak`'s pinned `TelegramMessenger/TinyASR` packs and `silero_vad.onnx.gz`). Place a language pack (e.g. `zh.tzf.gz` or `en-ru-uk.tzf.gz`) and `silero_vad.onnx.gz` into `%APPDATA%\pony-vesper\models` (or `$XDG_CONFIG_HOME/pony-vesper/models`), or set `PONY_VESPER_TINYASR_DIR` (or `PONY_VESPER_TINYASR_MODEL` + `PONY_VESPER_TINYASR_VAD`, plus optional `PONY_VESPER_TINYASR_LANG`).

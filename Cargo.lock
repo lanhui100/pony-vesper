@@ -3482,9 +3482,11 @@ dependencies = [
 name = "pony-vesper-voice"
 version = "0.1.2"
 dependencies = [
+ "flate2",
  "pony-vesper-core",
  "pony-vesper-platform",
  "pony-vesper-safety",
+ "tinyasr",
 ]
 
 [[package]]
@@ -4637,6 +4639,11 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=39021c5372df3d311c9968583c60331e03ab097b#39021c5372df3d311c9968583c60331e03ab097b"
 
 [[package]]
 name = "tinystr"
