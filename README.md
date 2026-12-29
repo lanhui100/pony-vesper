@@ -1,3 +1,5 @@
+<p align="left"><img src="assets/pony-vesper-logo-dark.svg" width="64" height="64" alt="Pony-Vesper Logo" /></p>
+
 # Pony-Vesper
 
 Rust + GPUI (`=0.3.0`) implementation of **Pony-Vesper**, a voice-first desktop AI assistant with compile-time safety capabilities, fail-closed privacy shielding, ZDR-enforced BYOK LLM routing, and a strictly headless MCP JSON-RPC 2.0 stdio server.
