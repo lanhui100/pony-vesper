@@ -6,8 +6,8 @@
 | 槽位 | 应填内容 |
 |---|---|
 | 项目名 | pony-vesper |
-| 一句话定位 | 待定（草案，待人确认）：pony 系列的新项目初始骨架 |
-| 技术栈 | 待定（草案，待人确认）：仓库当前为空骨架，尚无 manifest |
+| 一句话定位 | 语音优先的桌面 AI 助手：编译期安全能力、fail-closed 隐私屏蔽、强 ZDR 的 BYOK LLM 路由与纯 std 无头 MCP 服务 |
+| 技术栈 | Rust（MSRV 1.91，7 crate workspace；GPUI 0.3.0 桌面 HUD 需 1.95）+ GPUI |
 | 成熟度目标 | L2 |
 
 <!-- sync-body --><!-- 投影体起点：ponygo sync 从此锚点之后抽取（语言无关；勿删，删了回退中文标题匹配） -->
