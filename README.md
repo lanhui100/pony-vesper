@@ -1,3 +1,60 @@
-# pony-vesper
+# Pony-Vesper
 
-项目初始骨架，待补充。
+Rust + GPUI (`=0.3.0`) implementation of **Pony-Vesper**, a voice-first desktop AI assistant with compile-time safety capabilities, fail-closed privacy shielding, ZDR-enforced BYOK LLM routing, and a strictly headless MCP JSON-RPC 2.0 stdio server.
+
+## Architecture (Strict Acyclic DAG)
+
+```text
+pony-vesper-safety
+   ├── pony-vesper-platform (depends on safety)
+   ├── pony-vesper-voice    (depends on safety)
+   └── pony-vesper-core     (depends on safety + platform)
+          ├── pony-vesper-mcp (depends on safety + platform + core; strictly headless: ZERO UI dependency)
+          └── pony-vesper-ui  (depends on safety + platform + core + voice; pure-std ViewModel + optional GPUI 0.3.0)
+                 └── pony-vesper-cli (`pony-vesper` binary)
+```
+
+### Core Security & Reliability Invariants
+- **Compile-Time Capability Pattern**: `PlatformDriver::execute` only accepts move-only `pony_vesper_safety::ApprovedAction` (private constructor, no `Clone`/`Copy`), wrapped in RAII `InputGuard`.
+- **Contextual Risk & Out-of-Band Confirmation**: `SafetyGate` evaluates `Action × TargetContext × TriggerSource` with HMAC-SHA256 tokens (TTL ≤ 30s, bounded pending queue, single-use `consume_once`, full `pid + window_id + ui_state_hash` TOCTOU check, and live `HardBlocked` re-verification). Only `pony-vesper-ui` can emit `ApprovalChannel::OutOfBandUiClick`; `McpClient` and `VoiceTranscript` approvals are categorically rejected.
+- **Fail-Closed PrivacyShield**: Password managers and sensitive windows are blocked before cost reservation or LLM invocation; screenshots black out sensitive pixel rects; secrets/keys/cards/JSON KV credentials are redacted in linear time.
+- **Strict ZDR Enforcement**: `is_zdr_verified_endpoint` validates HTTPS scheme, exact allowlisted hosts/paths, port 443, and rejects `@` userinfo, `..`/`%2e`/`%2f`/`%5c` traversal, external plaintext `http://`, and redirects (`follow_redirects: false` + 3xx rejection).
+- **Pure-`std` Hardened MCP Server**: `pony-vesper --mcp` runs with `has_interactive_ui = false`, MCP `2024-11-05` `inputSchema`, bounded 1 MiB frames (`fill_buf`/`consume` newline sync), max JSON depth 32, duplicate-key rejection, self-approval rejection (`-32004`), and pure JSONL `stdout`.
+
+## Toolchain Requirements (MSRV)
+- **Offline Pure-`std` Workspace (`default` features)**: `rustc >= 1.91` (zero external crates, zero GPU required).
+- **Desktop Native HUD (`gpui-native,os-native`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.
+
+## Quick Start
+
+### 1. Run Offline Pure-`std` Tests & Lints (`rustc >= 1.91`)
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### 2. Run Headless MCP Server (`stdio`)
+```bash
+cargo run --bin pony-vesper -- --mcp
+```
+
+Example MCP client configuration (Claude Desktop / Cursor):
+```json
+{
+  "mcpServers": {
+    "pony-vesper": {
+      "command": "pony-vesper",
+      "args": ["--mcp"],
+      "env": {
+        "PONY_VESPER_OPENROUTER_API_KEY": "sk-or-..."
+      }
+    }
+  }
+}
+```
+
+### 3. Build Native Desktop HUD with GPUI `=0.3.0` (`rustc >= 1.95`)
+```bash
+cargo build --release -p pony-vesper-cli --features gpui-native,os-native
+./target/release/pony-vesper --hud
+```

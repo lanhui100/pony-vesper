@@ -1,0 +1,33 @@
+[package]
+name = "pony-vesper-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Embeddable facade library and thin CLI entrypoint for Pony-Vesper"
+
+[lib]
+name = "pony_vesper_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pony-vesper"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = []
+gpui-native = ["pony-vesper-ui/gpui-native"]
+os-native = ["pony-vesper-platform/os-native"]
+
+[dependencies]
+pony-vesper-safety.workspace = true
+pony-vesper-platform.workspace = true
+pony-vesper-core.workspace = true
+pony-vesper-voice.workspace = true
+pony-vesper-mcp.workspace = true
+pony-vesper-ui.workspace = true
+
+[lints]
+workspace = true

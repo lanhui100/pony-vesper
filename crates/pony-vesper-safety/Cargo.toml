@@ -1,0 +1,10 @@
+[package]
+name = "pony-vesper-safety"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency SafetyGate, Capability Token, and Privacy Shield for Pony-Vesper"
+
+[lints]
+workspace = true

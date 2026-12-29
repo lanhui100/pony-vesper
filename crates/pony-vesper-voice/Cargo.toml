@@ -1,0 +1,16 @@
+[package]
+name = "pony-vesper-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pony-vesper-safety.workspace = true
+pony-vesper-core.workspace = true
+
+[dev-dependencies]
+pony-vesper-platform.workspace = true
+
+[lints]
+workspace = true

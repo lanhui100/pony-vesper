@@ -1,0 +1,22 @@
+[package]
+name = "pony-vesper-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Real desktop GPUI 0.3.0 native rendering (requires online crates.io + rustc >= 1.95 + GPU/display).
+gpui-native = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+pony-vesper-safety.workspace = true
+pony-vesper-platform.workspace = true
+pony-vesper-core.workspace = true
+pony-vesper-voice.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+
+[lints]
+workspace = true

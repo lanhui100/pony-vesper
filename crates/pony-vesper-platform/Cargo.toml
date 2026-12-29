@@ -1,0 +1,17 @@
+[package]
+name = "pony-vesper-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OS PlatformDriver, OverlayWindowExt, TrayAdapter, and RAII InputGuard for Pony-Vesper"
+
+[dependencies]
+pony-vesper-safety.workspace = true
+
+[features]
+default = []
+os-native = []
+
+[lints]
+workspace = true

@@ -1,0 +1,567 @@
+//! Privacy Shield:
+//! - Redacted<T> wrapper preventing accidental secret leakage in Debug/Display logs
+//! - Process/BundleID/WindowClass exclusion for password managers & keyrings
+//! - Linear-time text redactor (zero ReDoS) with Luhn-validated credit card detection
+//! - Irreversible pixel-level black-box masking on RGBA screenshots (fail-closed)
+//! - Clean child-process environment whitelist (`env_clear` semantics)
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Wrapper for sensitive strings (API keys, passwords, tokens) that never leaks
+/// plaintext in `Debug` or `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Redacted<T> {
+    inner: T,
+}
+
+impl<T> Redacted<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    /// Explicitly access the underlying sensitive value at the boundary where needed.
+    pub fn expose(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> fmt::Debug for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<T> fmt::Display for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Axis-aligned rectangle in physical screenshot pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Raw RGBA8 screenshot buffer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenshotBuffer {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 pixels: `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+    /// Sensitive bounding boxes (e.g. password fields, masked windows) to black out.
+    pub sensitive_regions: Vec<PixelRect>,
+}
+
+impl fmt::Debug for ScreenshotBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScreenshotBuffer")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self.rgba.len())
+            .field("sensitive_regions", &self.sensitive_regions.len())
+            .finish()
+    }
+}
+
+/// Process/window identity used for Privacy Shield exclusion.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowIdentity {
+    pub pid: u32,
+    pub process_path: String,
+    pub bundle_id: Option<String>,
+    pub window_class: String,
+    pub window_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyError {
+    /// Target window belongs to an excluded password manager or keyring process.
+    ExcludedSensitiveProcess { reason: String },
+    /// Screenshot buffer dimensions/length are invalid; fail-closed.
+    InvalidScreenshotBuffer { expected: usize, actual: usize },
+    /// Sensitive region lies completely out of bounds or overflows.
+    InvalidMaskRegion,
+}
+
+impl fmt::Display for PrivacyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExcludedSensitiveProcess { reason } => {
+                write!(f, "privacy shield blocked excluded sensitive process: {reason}")
+            }
+            Self::InvalidScreenshotBuffer { expected, actual } => {
+                write!(
+                    f,
+                    "privacy shield fail-closed: invalid screenshot buffer (expected {expected} bytes, got {actual})"
+                )
+            }
+            Self::InvalidMaskRegion => {
+                write!(f, "privacy shield fail-closed: invalid mask region coordinates")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PrivacyError {}
+
+/// Central Privacy Shield policy & sanitizer.
+#[derive(Debug, Clone)]
+pub struct PrivacyShield {
+    excluded_process_names: Vec<String>,
+    excluded_bundle_ids: Vec<String>,
+    excluded_window_classes: Vec<String>,
+    env_whitelist: Vec<String>,
+}
+
+impl Default for PrivacyShield {
+    fn default() -> Self {
+        Self {
+            excluded_process_names: vec![
+                "1password".into(),
+                "bitwarden".into(),
+                "keepassxc".into(),
+                "keepass".into(),
+                "keychain access".into(),
+                "seahorse".into(),
+                "gnome-keyring".into(),
+                "kwalletmanager".into(),
+                "dashlane".into(),
+                "lastpass".into(),
+                "enpass".into(),
+            ],
+            excluded_bundle_ids: vec![
+                "com.1password.1password".into(),
+                "com.bitwarden.desktop".into(),
+                "org.keepassxc.keepassxc".into(),
+                "com.apple.keychainaccess".into(),
+            ],
+            excluded_window_classes: vec![
+                "1password".into(),
+                "bitwarden".into(),
+                "keepassxc".into(),
+                "seahorse".into(),
+            ],
+            env_whitelist: vec![
+                "PATH".into(),
+                "HOME".into(),
+                "USER".into(),
+                "LANG".into(),
+                "LC_ALL".into(),
+                "TERM".into(),
+                "DISPLAY".into(),
+                "WAYLAND_DISPLAY".into(),
+                "XDG_RUNTIME_DIR".into(),
+            ],
+        }
+    }
+}
+
+impl PrivacyShield {
+    /// Check if a window/process must be excluded from screenshots and UI tree reads.
+    /// Matches executable path/basename, Bundle ID, and window class (not just title).
+    pub fn check_window_allowed(&self, id: &WindowIdentity) -> Result<(), PrivacyError> {
+        let proc_lower = id.process_path.to_ascii_lowercase();
+        let basename = proc_lower
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(proc_lower.as_str());
+
+        for name in &self.excluded_process_names {
+            if basename.contains(name) || proc_lower.contains(name) {
+                return Err(PrivacyError::ExcludedSensitiveProcess {
+                    reason: format!("process_path matched '{name}'"),
+                });
+            }
+        }
+
+        if let Some(bundle) = &id.bundle_id {
+            let bundle_lower = bundle.to_ascii_lowercase();
+            for blocked in &self.excluded_bundle_ids {
+                if bundle_lower == *blocked || bundle_lower.starts_with(&format!("{blocked}.")) {
+                    return Err(PrivacyError::ExcludedSensitiveProcess {
+                        reason: format!("bundle_id matched '{blocked}'"),
+                    });
+                }
+            }
+        }
+
+        let class_lower = id.window_class.to_ascii_lowercase();
+        for blocked_class in &self.excluded_window_classes {
+            if class_lower.contains(blocked_class) {
+                return Err(PrivacyError::ExcludedSensitiveProcess {
+                    reason: format!("window_class matched '{blocked_class}'"),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Irreversibly black-out all `sensitive_regions` in an RGBA screenshot buffer.
+    /// Fail-closed if buffer length or coordinates are malformed.
+    pub fn redact_screenshot(&self, mut buf: ScreenshotBuffer) -> Result<ScreenshotBuffer, PrivacyError> {
+        let expected = (buf.width as usize)
+            .checked_mul(buf.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(PrivacyError::InvalidMaskRegion)?;
+
+        if expected == 0 || buf.rgba.len() != expected {
+            return Err(PrivacyError::InvalidScreenshotBuffer {
+                expected,
+                actual: buf.rgba.len(),
+            });
+        }
+
+        for rect in &buf.sensitive_regions {
+            let x_end = rect.x.checked_add(rect.width).ok_or(PrivacyError::InvalidMaskRegion)?;
+            let y_end = rect.y.checked_add(rect.height).ok_or(PrivacyError::InvalidMaskRegion)?;
+            let clamped_x_end = x_end.min(buf.width);
+            let clamped_y_end = y_end.min(buf.height);
+            if rect.x >= buf.width || rect.y >= buf.height {
+                continue;
+            }
+            for y in rect.y..clamped_y_end {
+                for x in rect.x..clamped_x_end {
+                    let idx = ((y as usize) * (buf.width as usize) + (x as usize)) * 4;
+                    buf.rgba[idx] = 0;     // R
+                    buf.rgba[idx + 1] = 0; // G
+                    buf.rgba[idx + 2] = 0; // B
+                    buf.rgba[idx + 3] = 255; // Opaque black
+                }
+            }
+        }
+
+        Ok(buf)
+    }
+
+    /// Build a strictly whitelisted child-process environment (`env_clear` + whitelist).
+    /// Guarantees Pony-Vesper's own API keys and arbitrary secret env vars never leak to children.
+    pub fn build_clean_env<'a, I>(&self, parent_env: I) -> BTreeMap<String, String>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut clean = BTreeMap::new();
+        for (k, v) in parent_env {
+            if self.env_whitelist.iter().any(|allowed| allowed == k) {
+                clean.insert(k.to_string(), v.to_string());
+            }
+        }
+        clean
+    }
+
+    /// Linear-time text sanitizer (O(N), zero ReDoS):
+    /// - Case-insensitive PEM private key blocks
+    /// - Known API key prefixes (`sk-`, `AIza`, `xoxb-`, `hf_`, `glpat-`, `ghp_`, `AKIA`, etc.)
+    /// - `Bearer <token>` headers (including multiple spaces/tabs)
+    /// - Key-value credentials (including JSON `"password": "..."` and escaped quotes)
+    /// - Luhn-validated credit card numbers (13-19 digits, allowing space/hyphen separators)
+    pub fn redact_text(&self, input: &str) -> String {
+        let step1 = redact_pem_blocks(input);
+        let step2 = redact_bearer_and_api_keys(&step1);
+        let step3 = redact_kv_credentials(&step2);
+        redact_luhn_cards(&step3)
+    }
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    // ASCII lowercasing preserves byte length and UTF-8 char boundaries 1:1.
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while let Some(rel_start) = lower[pos..].find("-----begin ") {
+        let start = pos + rel_start;
+        out.push_str(&input[pos..start]);
+        let after_start = &lower[start..];
+        if let Some(end_marker) = after_start.find("-----end ") {
+            let after_end = &after_start[end_marker..];
+            if let Some(tail) = after_end.find("-----") {
+                let closing_start = tail + 5;
+                if let Some(final_dashes) = after_end[closing_start..].find("-----") {
+                    let block_end = start + end_marker + closing_start + final_dashes + 5;
+                    out.push_str("[REDACTED_PRIVATE_KEY]");
+                    pos = block_end;
+                    continue;
+                }
+            }
+        }
+        // Unclosed PEM header: fail-closed redact to end of input.
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        return out;
+    }
+
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn redact_bearer_and_api_keys(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-ant-",
+        "sk-or-v1-",
+        "sk-proj-",
+        "sk_live_",
+        "rk_live_",
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "glpat-",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "hf_",
+        "ya29.",
+        "AKIA",
+        "ASIA",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Check "Bearer" followed by 1+ horizontal whitespace (space or tab), case-insensitive.
+        let at_word_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_word_boundary
+            && i + 7 <= bytes.len()
+            && input[i..].get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            let mut token_start = i + 6;
+            while token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
+                token_start += 1;
+            }
+            let mut token_end = token_start;
+            while token_end < bytes.len() && is_token_char(bytes[token_end]) {
+                token_end += 1;
+            }
+            if token_end - token_start >= 12 {
+                out.push_str(&input[i..token_start]);
+                out.push_str("[REDACTED_TOKEN]");
+                i = token_end;
+                continue;
+            }
+        }
+
+        // Check known API key prefixes at word boundaries
+        let mut matched_prefix = false;
+        if at_word_boundary {
+            for &prefix in PREFIXES {
+                if input[i..].starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    let total_len = end - i;
+                    let min_len = if prefix == "AKIA" || prefix == "ASIA" {
+                        20
+                    } else {
+                        16
+                    };
+                    if total_len >= min_len {
+                        out.push_str("[REDACTED_KEY]");
+                        i = end;
+                        matched_prefix = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_prefix {
+            continue;
+        }
+
+        // Advance one UTF-8 character cleanly
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Luhn checksum validation for 13..=19 digit card numbers.
+pub fn luhn_valid(digits: &[u8]) -> bool {
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        if d > 9 {
+            return false;
+        }
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn redact_luhn_cards(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let at_digit_start = bytes[i].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+
+        if at_digit_start {
+            let mut j = i;
+            let mut digits: Vec<u8> = Vec::with_capacity(20);
+            let mut last_digit_end = i;
+            let mut prev_was_sep = false;
+
+            while j < bytes.len() && digits.len() <= 19 {
+                if bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] - b'0');
+                    j += 1;
+                    last_digit_end = j;
+                    prev_was_sep = false;
+                } else if matches!(bytes[j], b' ' | b'-') && !prev_was_sep {
+                    prev_was_sep = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let ends_cleanly =
+                last_digit_end == bytes.len() || !bytes[last_digit_end].is_ascii_alphanumeric();
+
+            if ends_cleanly && luhn_valid(&digits) {
+                out.push_str("[REDACTED_CARD]");
+                i = last_digit_end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn redact_kv_credentials(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "access_token",
+        "api_key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let mut matched = false;
+        if at_boundary {
+            // Allow optional leading quote for JSON/YAML keys (e.g. `"password": "s3cr3t"`).
+            let (key_quote, key_start) = if matches!(bytes[i], b'"' | b'\'') {
+                (Some(bytes[i]), i + 1)
+            } else {
+                (None, i)
+            };
+
+            for &key in KEYS {
+                let klen = key.len();
+                if key_start + klen < bytes.len()
+                    && input[key_start..]
+                        .get(..klen)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(key))
+                {
+                    let mut j = key_start + klen;
+                    if let Some(kq) = key_quote {
+                        if j < bytes.len() && bytes[j] == kq {
+                            j += 1;
+                        } else {
+                            continue;
+                        }
+                    }
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                        j += 1;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        let val_start = j;
+                        let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                            let q = bytes[j];
+                            j += 1;
+                            Some(q)
+                        } else {
+                            None
+                        };
+                        while j < bytes.len() {
+                            let b = bytes[j];
+                            if let Some(q) = quote {
+                                if b == b'\\' && j + 1 < bytes.len() {
+                                    // Skip escaped quote/character inside quoted string.
+                                    j += 2;
+                                    continue;
+                                }
+                                if b == q {
+                                    j += 1;
+                                    break;
+                                }
+                            } else if b.is_ascii_whitespace()
+                                || matches!(b, b',' | b';' | b'&' | b')' | b']' | b'}')
+                            {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if j > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("[REDACTED_SECRET]");
+                            i = j;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
