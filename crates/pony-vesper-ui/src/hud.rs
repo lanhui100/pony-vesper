@@ -144,6 +144,18 @@ impl UiController {
         self.voice.state()
     }
 
+    /// Redacts arbitrary text (including error strings) through `PrivacyShield` before storing
+    /// or displaying in any UI layer.
+    pub fn redact_text(&self, text: &str) -> String {
+        self.engine.privacy_shield().redact_text(text)
+    }
+
+    /// Emits a redacted error diagnostic through the caller-configured `DiagnosticsSink`.
+    pub fn report_error(&self, target: &'static str, raw_msg: &str) {
+        let safe = self.redact_text(raw_msg);
+        self.diagnostics.emit(DiagLevel::Error, target, &safe);
+    }
+
     pub fn refresh(&mut self, now_utc_secs: u64) -> Result<HudViewModel, UiError> {
         self.voice.tick_idle(now_utc_secs);
         self.overlay_canvas.prune_expired(now_utc_secs);

@@ -59,8 +59,10 @@ Example MCP client configuration (Claude Desktop / Cursor):
 }
 ```
 
-### 3. Build Native Desktop HUD with GPUI `=0.3.0` (`rustc >= 1.95`)
+### 3. Build Native Desktop App with GPUI `=0.3.0` (`rustc >= 1.95`)
 ```bash
 cargo build --release -p pony-vesper-cli --features gpui-native,os-native
-./target/release/pony-vesper --hud
+./target/release/pony-vesper-desktop
 ```
+- `pony-vesper-desktop` (`windows_subsystem = "windows"` on Windows release builds) opens the normal GPUI desktop window without spawning a console window.
+- `pony-vesper` remains the console CLI/MCP binary (`--hud`, `--mcp`, `--check-update`, `--version`).

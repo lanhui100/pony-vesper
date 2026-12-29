@@ -15,6 +15,11 @@ name = "pony-vesper"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "pony-vesper-desktop"
+path = "src/desktop_main.rs"
+required-features = ["cli", "gpui-native"]
+
 [features]
 default = ["cli"]
 cli = []

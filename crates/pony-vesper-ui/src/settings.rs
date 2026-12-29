@@ -310,4 +310,66 @@ mod tests {
             "click_through must be restored after confirmation approval failure"
         );
     }
+
+    #[test]
+    fn ui_controller_redacts_error_text_and_diagnostics_before_display() {
+        use pony_vesper_safety::{DiagLevel, DiagnosticsSink};
+        use std::sync::Mutex;
+
+        struct CaptureSink(Mutex<Vec<String>>);
+        impl DiagnosticsSink for CaptureSink {
+            fn emit(&self, _lvl: DiagLevel, _tgt: &'static str, msg: &str) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(msg.to_string());
+                }
+            }
+        }
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("redact-err", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let sink = Arc::new(CaptureSink(Mutex::new(Vec::new())));
+        let ui = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_diagnostics(sink.clone());
+
+        let raw_err = "transport failed with key sk-ant-supersecret9876543210";
+        let safe = ui.redact_text(raw_err);
+        assert!(!safe.contains("supersecret9876543210"));
+
+        ui.report_error("pony-vesper-ui", raw_err);
+        let logged = sink.0.lock().map(|g| g.join(" ")).unwrap_or_default();
+        assert!(!logged.is_empty());
+        assert!(!logged.contains("supersecret9876543210"));
+    }
 }
