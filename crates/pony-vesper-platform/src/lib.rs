@@ -1,15 +1,26 @@
 #![cfg_attr(not(feature = "os-native"), forbid(unsafe_code))]
 
+pub(crate) mod audio_capture;
 pub(crate) mod driver;
 pub(crate) mod mock;
 pub(crate) mod native;
+pub(crate) mod native_driver;
 
+#[cfg(feature = "os-native")]
+pub use audio_capture::NativeAudioInput;
+pub use audio_capture::{bytes_le_to_pcm16, CAPTURE_FRAME_SAMPLES, CAPTURE_SAMPLE_RATE_HZ};
 pub use driver::{
     CaptureHideGuard, ExecutionReceipt, InputGuard, ObservedInputEvent, OverlayWindowExt,
     PlatformDriver, PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,
 };
 pub use mock::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter};
 pub use native::{detect_os_backend_from, overlay_policy_for, NativeOverlayPolicy, OsBackendKind};
+#[cfg(feature = "os-native")]
+pub use native_driver::NativePlatformDriver;
+pub use native_driver::{
+    compute_ui_state_hash, decode_uncompressed_bmp_rgba, key_name_to_vk, normalize_abs_coord,
+    validate_exec_token, SAFE_CHILD_ENV_ALLOWLIST,
+};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]

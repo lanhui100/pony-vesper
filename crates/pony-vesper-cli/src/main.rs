@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use pony_vesper_cli::{run_cli, AppConfig};
 use pony_vesper_core::{LlmProviderKind, SecretKeyId};
-use pony_vesper_platform::detect_os_backend_from;
+use pony_vesper_platform::{detect_os_backend_from, SAFE_CHILD_ENV_ALLOWLIST};
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, Redacted, ShutdownToken};
 use std::{io, process::ExitCode, sync::Arc};
 
@@ -10,6 +10,19 @@ impl DiagnosticsSink for StderrSink {
     fn emit(&self, lvl: DiagLevel, tgt: &'static str, msg: &str) {
         eprintln!("[{tgt}][{lvl:?}] {msg}");
     }
+}
+
+fn collect_safe_child_env() -> Vec<(String, String)> {
+    SAFE_CHILD_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|&k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|v| (k.to_string(), v))
+        })
+        .collect()
 }
 
 fn main() -> ExitCode {
@@ -28,6 +41,7 @@ fn main() -> ExitCode {
         session_id: format!("pony-vesper-pid-{}", std::process::id()),
         os_backend: detect_os_backend_from(wl.as_deref(), x11.as_deref()),
         diagnostics: Arc::new(StderrSink),
+        safe_child_env: collect_safe_child_env(),
         ..AppConfig::default()
     };
     cfg.provider.api_key = Redacted::new(key);

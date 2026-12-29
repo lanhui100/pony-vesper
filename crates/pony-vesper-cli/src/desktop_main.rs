@@ -6,10 +6,13 @@
 
 use pony_vesper_cli::{
     config_store::{apply_settings_draft_to_config, default_config_path_from, load_settings},
+    http_asr::AsrConfig,
     now_utc_secs, run_hud, AppConfig,
 };
 use pony_vesper_core::{LlmProviderKind, SecretKeyId};
-use pony_vesper_platform::detect_os_backend_from;
+use pony_vesper_platform::{
+    detect_os_backend_from, CAPTURE_SAMPLE_RATE_HZ, SAFE_CHILD_ENV_ALLOWLIST,
+};
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, PrivacyShield, Redacted, ShutdownToken};
 use std::{fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -51,6 +54,16 @@ fn read_non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn collect_safe_child_env() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for &key in SAFE_CHILD_ENV_ALLOWLIST {
+        if let Some(val) = read_non_empty_env(key) {
+            env.push((key.to_string(), val));
+        }
+    }
+    env
+}
+
 fn resolve_api_key_for(kind: LlmProviderKind) -> String {
     SecretKeyId::LlmApiKey(kind)
         .env_var_name()
@@ -59,6 +72,20 @@ fn resolve_api_key_for(kind: LlmProviderKind) -> String {
         .and_then(read_non_empty_env)
         .or_else(|| read_non_empty_env("PONY_VESPER_API_KEY"))
         .unwrap_or_default()
+}
+
+fn resolve_asr_config() -> Option<AsrConfig> {
+    let endpoint_url = read_non_empty_env("PONY_VESPER_ASR_ENDPOINT")?;
+    let model = read_non_empty_env("PONY_VESPER_ASR_MODEL").unwrap_or_else(|| "whisper-1".into());
+    let key = read_non_empty_env("PONY_VESPER_ASR_API_KEY")
+        .or_else(|| read_non_empty_env("PONY_VESPER_OPENAI_API_KEY"))
+        .unwrap_or_default();
+    Some(AsrConfig {
+        endpoint_url,
+        model,
+        api_key: Redacted::new(key),
+        sample_rate_hz: CAPTURE_SAMPLE_RATE_HZ,
+    })
 }
 
 fn main() -> ExitCode {
@@ -84,6 +111,8 @@ fn main() -> ExitCode {
         os_backend: detect_os_backend_from(wl.as_deref(), x11.as_deref()),
         diagnostics: sink.clone(),
         config_path: config_path.clone(),
+        safe_child_env: collect_safe_child_env(),
+        asr: resolve_asr_config(),
         ..AppConfig::default()
     };
 
