@@ -353,7 +353,6 @@ fn spawn_voice_capture_worker(
                         &dir,
                         language.as_deref(),
                         |status| {
-                            diagnostics.emit(DiagLevel::Info, "pony-vesper-voice", status);
                             set_status(status);
                         },
                     ) {

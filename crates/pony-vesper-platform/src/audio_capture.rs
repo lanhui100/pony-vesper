@@ -6,6 +6,7 @@
 //! - Unix (macOS/Linux): bounded subprocess capture via `rec` (SoX) or `arecord` (ALSA).
 
 #[cfg(feature = "os-native")]
+#[cfg(not(target_os = "windows"))]
 use crate::driver::PlatformError;
 
 /// Default PCM sample rate for local TinyASR voice capture (16 kHz mono).

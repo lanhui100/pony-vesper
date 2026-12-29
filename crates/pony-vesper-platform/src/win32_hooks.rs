@@ -279,7 +279,7 @@ mod win32_impl {
     pub struct Win32InputMonitor {
         thread_id: u32,
         join_handle: Option<JoinHandle<()>>,
-        hotkey_rx: Receiver<GlobalHotkeyEvent>,
+        hotkey_rx: Mutex<Receiver<GlobalHotkeyEvent>>,
     }
 
     impl Win32InputMonitor {
@@ -442,13 +442,13 @@ mod win32_impl {
             Ok(Self {
                 thread_id,
                 join_handle: Some(join_handle),
-                hotkey_rx,
+                hotkey_rx: Mutex::new(hotkey_rx),
             })
         }
 
         /// Non-blocking poll for pending global hotkey events.
         pub fn try_recv_hotkey(&self) -> Option<GlobalHotkeyEvent> {
-            self.hotkey_rx.try_recv().ok()
+            self.hotkey_rx.lock().ok().and_then(|rx| rx.try_recv().ok())
         }
     }
 
