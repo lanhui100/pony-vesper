@@ -229,14 +229,21 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
             ..Default::default()
         }));
 
-    Ok(Arc::new(AgentEngine::new_with_shared_config(
+    let engine = Arc::new(AgentEngine::new_with_shared_config(
         gate,
         privacy,
         platform,
         cost,
         shared_provider,
         llm,
-    )))
+    ));
+    if let Some(cfg_path) = config.config_path.as_ref() {
+        if let Some(parent) = cfg_path.parent() {
+            let shortcuts_path = parent.join("shortcuts.md");
+            load_optional_shortcuts_file(&shortcuts_path, &engine, &config.diagnostics);
+        }
+    }
+    Ok(engine)
 }
 
 /// Runs the strictly headless MCP JSON-RPC 2.0 server over caller-provided I/O streams
@@ -269,6 +276,57 @@ pub fn run_mcp<R: BufRead, W: Write>(
     let server = McpServer::new(engine).with_diagnostics(config.diagnostics.clone());
     server.serve_stdio_with_shutdown(reader, writer, shutdown, now_secs)?;
     Ok(())
+}
+
+/// Safely loads an optional user `shortcuts.md` file (rejecting symlinks and files > 64 KiB).
+fn load_optional_shortcuts_file(
+    path: &std::path::Path,
+    engine: &AgentEngine,
+    diagnostics: &Arc<dyn DiagnosticsSink>,
+) {
+    use std::io::Read;
+    const MAX_SHORTCUTS_BYTES: u64 = 64 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: must be a regular non-symlink file",
+        );
+        return;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_SHORTCUTS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return;
+    }
+    if buf.len() as u64 > MAX_SHORTCUTS_BYTES {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: exceeds 64 KiB safety limit",
+        );
+        return;
+    }
+    if let Ok(text) = String::from_utf8(buf) {
+        if let Ok(count) = engine.load_shortcuts_markdown(&text) {
+            if count > 0 {
+                diagnostics.emit(
+                    DiagLevel::Warn,
+                    "pony-vesper-cli",
+                    &format!("loaded {count} user shortcuts from shortcuts.md"),
+                );
+            }
+        }
+    }
 }
 
 /// Builds a headless-testable `UiController` from explicit `AppConfig`.
@@ -338,7 +396,8 @@ fn spawn_voice_capture_worker(
 ) {
     use pony_vesper_platform::{NativeAudioInput, CAPTURE_FRAME_SAMPLES};
     use pony_vesper_voice::{
-        TinyAsrEngine, VadConfig, VoiceCaptureAccumulator, VoiceCaptureEvent, VoiceState,
+        compute_pcm16_rms_normalized, TinyAsrEngine, VadConfig, VoiceCaptureAccumulator,
+        VoiceCaptureEvent, VoiceState,
     };
 
     let _ = std::thread::Builder::new()
@@ -419,10 +478,17 @@ fn spawn_voice_capture_worker(
                 .lock()
                 .map(|c| c.worker_busy_arc())
                 .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let mut rms_frame_tick: u8 = 0;
             while !shutdown.is_cancelled() {
                 let is_muted = controller
                     .lock()
-                    .map(|c| c.voice_state() == VoiceState::Muted)
+                    .map(|mut c| {
+                        let muted = c.voice_state() == VoiceState::Muted;
+                        if muted {
+                            c.set_mic_rms_level(0.0);
+                        }
+                        muted
+                    })
                     .unwrap_or(true);
                 if is_muted {
                     acc.reset();
@@ -443,6 +509,14 @@ fn spawn_voice_capture_worker(
                         continue;
                     }
                 };
+
+                rms_frame_tick = rms_frame_tick.wrapping_add(1);
+                if rms_frame_tick % 4 == 0 {
+                    let rms = compute_pcm16_rms_normalized(&frame[..n]);
+                    if let Ok(mut ctrl) = controller.lock() {
+                        ctrl.set_mic_rms_level(rms);
+                    }
+                }
 
                 match acc.push_frame(&frame[..n], &asr) {
                     Ok(Some(VoiceCaptureEvent::Partial(text))) => {

@@ -224,6 +224,9 @@ impl PonyVesperHudView {
                 onboarding_step: OnboardingStep::Welcome,
                 onboarding_completed: true,
                 hud_visible: true,
+                mic_rms_percent: 0,
+                heard_line_redacted: String::new(),
+                is_watching: false,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 
@@ -244,6 +247,14 @@ impl PonyVesperHudView {
                         ) {
                             should_quit = true;
                             return;
+                        }
+                        if let Some(watch_tts) = ctrl.take_pending_watch_tts() {
+                            let tts = ctrl.tts_arc();
+                            let _ = std::thread::Builder::new()
+                                .name("vesper-watch-tts".into())
+                                .spawn(move || {
+                                    let _ = tts.speak(&watch_tts);
+                                });
                         }
                         if let Ok(vm) = ctrl.refresh(now) {
                             if vm != view.snapshot {
@@ -1522,18 +1533,42 @@ impl PonyVesperHudView {
                             .rounded(px(99.0))
                             .bg(rgb(dot_color)),
                     )
+                    .child({
+                        // Live 5-bar RMS voice waveform indicator (muted/idle = subtle baseline).
+                        let rms = if self.snapshot.voice_muted {
+                            0u8
+                        } else {
+                            self.snapshot.mic_rms_percent.min(100)
+                        };
+                        let weights: [f32; 5] = [0.45, 0.80, 1.0, 0.75, 0.50];
+                        let bar_color = if rms > 5 {
+                            rgb(ACCENT_GREEN)
+                        } else {
+                            rgb(BORDER_SUBTLE)
+                        };
+                        let mut wave = div().flex().items_center().gap(px(2.0)).h(px(14.0));
+                        for w in weights {
+                            let h_px = (3.0 + (f32::from(rms) / 100.0) * 11.0 * w).clamp(3.0, 14.0);
+                            wave = wave
+                                .child(div().w(px(2.5)).h(px(h_px)).rounded(px(2.0)).bg(bar_color));
+                        }
+                        wave
+                    })
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT_PRIMARY))
                             .child("Vesper"),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .truncate()
-                            .child(status_text),
-                    ),
+                    .child(div().text_color(rgb(TEXT_SECONDARY)).truncate().child(
+                        if !self.snapshot.heard_line_redacted.is_empty()
+                            && !self.snapshot.is_running_goal
+                        {
+                            format!("“{}”", self.snapshot.heard_line_redacted)
+                        } else {
+                            status_text
+                        },
+                    )),
             );
 
         let mut actions = div().flex().items_center().gap(px(6.0));
@@ -1581,6 +1616,25 @@ impl PonyVesperHudView {
                     .child("Resume")
                     .on_click(cx.listener(|this, _ev, _win, cx| {
                         this.spawn_async_resume(cx);
+                    })),
+            );
+        }
+
+        if self.snapshot.is_watching {
+            actions = actions.child(
+                div()
+                    .id("pill-cancel-watch")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .bg(rgb(0x1e3a5f))
+                    .border_1()
+                    .border_color(rgb(ACCENT_BLUE))
+                    .rounded(px(99.0))
+                    .text_color(rgb(0xe0f2fe))
+                    .cursor_pointer()
+                    .child("Watch ×")
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        let _ = this.dispatch(HudCommand::CancelWatch, cx);
                     })),
             );
         }

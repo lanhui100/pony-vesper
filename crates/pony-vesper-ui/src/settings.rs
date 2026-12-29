@@ -818,4 +818,71 @@ mod tests {
         assert_eq!(vm_saved.panel_mode, HudPanelMode::ExpandedDrawer);
         assert!(!vm_saved.settings_open);
     }
+
+    #[test]
+    fn phase3_waveform_heard_line_tiling_shortcuts_and_watch_eye_lifecycle() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("phase3-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 3_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-test".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 512,
+            },
+            llm,
+        ));
+        let loaded = engine
+            .load_shortcuts_markdown("- \"morning\" => key Ctrl+T\n")
+            .unwrap_or_else(|e| panic!("load shortcuts: {e}"));
+        assert_eq!(loaded, 1);
+
+        let overlay = Arc::new(MockOverlayWindow::new(true));
+        let tray = Arc::new(MockTrayAdapter::new(true));
+        let tts = Arc::new(MockTts::default());
+        let voice = VoiceController::new(VoiceConfig::default());
+        let mut ctrl = UiController::new(engine.clone(), voice, tts, overlay, tray)
+            .unwrap_or_else(|e| panic!("ui init: {e}"));
+
+        // 1) RMS waveform clamping + HeardLine secret redaction
+        ctrl.set_mic_rms_level(0.72);
+        let _ = ctrl.on_voice_partial("vesper check Bearer sk-secret-token-9999", 3_001);
+        let vm = ctrl.refresh(3_001).unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm.mic_rms_percent, 72);
+        assert!(!vm.heard_line_redacted.contains("sk-secret-token-9999"));
+        assert!(!vm.heard_line_redacted.is_empty());
+
+        // 2) WatchEye activation & cancellation through HUD command
+        engine.start_watch(
+            "Wait for build",
+            pony_vesper_core::WatchCondition::TitleContains("Build Succeeded".into()),
+            3_002,
+            120,
+        );
+        let vm_watching = ctrl.refresh(3_003).unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_watching.is_watching);
+
+        let vm_cancelled = ctrl
+            .handle_command(HudCommand::CancelWatch, 3_004)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(!vm_cancelled.is_watching);
+        assert!(ctrl.take_pending_watch_tts().is_none());
+    }
 }

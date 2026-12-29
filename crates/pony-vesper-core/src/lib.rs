@@ -7,9 +7,11 @@ pub(crate) mod json;
 pub(crate) mod llm;
 pub(crate) mod router;
 pub(crate) mod secrets;
+pub(crate) mod shortcuts;
 pub(crate) mod state_machine;
 pub(crate) mod update;
 pub(crate) mod vision;
+pub(crate) mod watch;
 
 pub use agent::{
     AgentEngine, AgentProgressEvent, CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
@@ -33,6 +35,10 @@ pub use router::{
     MAX_UNDO_ENTRIES,
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
+pub use shortcuts::{
+    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, VoiceShortcut,
+    MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
+};
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 pub use update::{
     check_for_update, compare_versions, current_update_platform, parse_manifest, parse_version,
@@ -45,6 +51,10 @@ pub use vision::{
     encode_png_rgb24, encode_screenshot_for_llm, screen_changed, EncodedVisionFrame,
     ResolutionMode, VisionError, DEFAULT_SCREEN_CHANGE_THRESHOLD, DETAIL_MAX_EDGE,
     MAX_ENCODED_PNG_BYTES, ROUTINE_MAX_EDGE,
+};
+pub use watch::{
+    WatchCondition, WatchEye, WatchPollOutcome, DEFAULT_WATCH_TTL_SECS,
+    MIN_WATCH_POLL_INTERVAL_SECS,
 };
 
 #[cfg(test)]

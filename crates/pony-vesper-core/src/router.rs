@@ -35,6 +35,16 @@ impl FastPathRouter {
             .insert(phrase.into().trim().to_ascii_lowercase(), actions);
     }
 
+    /// Loads `$0` local voice shortcuts parsed from a `shortcuts.md` document.
+    pub fn load_shortcuts_markdown(&mut self, markdown: &str) -> usize {
+        let parsed = crate::shortcuts::parse_shortcuts_markdown(markdown);
+        let count = parsed.len();
+        for sc in parsed {
+            self.register_shortcut(sc.trigger, sc.actions);
+        }
+        count
+    }
+
     pub fn preview_partial(&self, partial_text: &str) -> Option<FastPathPreview> {
         let lower = partial_text.trim().to_ascii_lowercase();
         if lower.is_empty() {
@@ -45,6 +55,14 @@ impl FastPathRouter {
             || lower == "undo"
             || lower == "stop"
             || lower == "sleep"
+            || lower == "snap left"
+            || lower == "snap right"
+            || lower == "tile left"
+            || lower == "tile right"
+            || lower == "maximize"
+            || lower == "minimize"
+            || lower == "switch window"
+            || crate::shortcuts::is_watch_command(&lower)
             || self.shortcuts.contains_key(&lower)
         {
             return Some(FastPathPreview {
@@ -78,6 +96,42 @@ impl FastPathRouter {
             return Some(vec![FastPathCommand::Action(Action::Scroll {
                 delta_x: 0,
                 delta_y: 300,
+            })]);
+        }
+        if matches!(
+            lower.as_str(),
+            "snap left" | "tile left" | "dock left" | "左分屏" | "窗口左分屏"
+        ) {
+            return Some(vec![FastPathCommand::Action(Action::PressKey {
+                key: "Left".into(),
+                modifiers: vec!["Meta".into()],
+            })]);
+        }
+        if matches!(
+            lower.as_str(),
+            "snap right" | "tile right" | "dock right" | "右分屏" | "窗口右分屏"
+        ) {
+            return Some(vec![FastPathCommand::Action(Action::PressKey {
+                key: "Right".into(),
+                modifiers: vec!["Meta".into()],
+            })]);
+        }
+        if matches!(lower.as_str(), "maximize" | "maximize window" | "最大化") {
+            return Some(vec![FastPathCommand::Action(Action::PressKey {
+                key: "Up".into(),
+                modifiers: vec!["Meta".into()],
+            })]);
+        }
+        if matches!(lower.as_str(), "minimize" | "minimize window" | "最小化") {
+            return Some(vec![FastPathCommand::Action(Action::PressKey {
+                key: "Down".into(),
+                modifiers: vec!["Meta".into()],
+            })]);
+        }
+        if matches!(lower.as_str(), "switch window" | "切换窗口") {
+            return Some(vec![FastPathCommand::Action(Action::PressKey {
+                key: "Tab".into(),
+                modifiers: vec!["Alt".into()],
             })]);
         }
         if let Some(app) = lower.strip_prefix("open ") {

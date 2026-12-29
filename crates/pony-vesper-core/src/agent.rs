@@ -198,6 +198,7 @@ pub struct AgentEngine {
     llm_transport: Arc<dyn LlmTransport>,
     active_run: AtomicBool,
     pause_requested: AtomicBool,
+    watch_eye: crate::watch::WatchEye,
     inner: Mutex<EngineInner>,
 }
 
@@ -244,6 +245,7 @@ impl AgentEngine {
             llm_transport,
             active_run: AtomicBool::new(false),
             pause_requested: AtomicBool::new(false),
+            watch_eye: crate::watch::WatchEye::new(),
             inner: Mutex::new(EngineInner {
                 state: AgentState::Idle,
                 partial_preview: None,
@@ -442,6 +444,40 @@ impl AgentEngine {
             .lock()
             .map(|g| matches!(g.state, AgentState::Interrupted))
             .unwrap_or(false)
+    }
+
+    /// Loads `$0` local voice macros from a `shortcuts.md` string into the fast-path router.
+    pub fn load_shortcuts_markdown(&self, markdown: &str) -> Result<usize, CoreError> {
+        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+        Ok(inner.router.load_shortcuts_markdown(markdown))
+    }
+
+    /// Starts a `$0` local `WatchEye` monitor with fail-closed `PrivacyShield` gating.
+    pub fn start_watch(
+        &self,
+        label: impl Into<String>,
+        condition: crate::watch::WatchCondition,
+        now_utc_secs: u64,
+        ttl_secs: u64,
+    ) {
+        self.watch_eye
+            .start(label, condition, now_utc_secs, ttl_secs);
+    }
+
+    /// Cancels any active `WatchEye` monitor.
+    pub fn cancel_watch(&self) {
+        self.watch_eye.cancel();
+    }
+
+    /// Returns `true` if a `WatchEye` monitor is currently active.
+    pub fn is_watching(&self) -> bool {
+        self.watch_eye.is_active()
+    }
+
+    /// Polls `WatchEye` once (rate-limited + fail-closed on sensitive windows).
+    pub fn poll_watch(&self, now_utc_secs: u64) -> crate::watch::WatchPollOutcome {
+        self.watch_eye
+            .poll_once(self.platform.as_ref(), self.privacy.as_ref(), now_utc_secs)
     }
 
     /// Checks whether `command_text` is an urgent stop/cancel fast-path command.
@@ -724,33 +760,71 @@ impl AgentEngine {
                 window_title: self.privacy.redact_text(&ui_tree.context.window_title),
             });
 
+            // `$0` local WatchEye trigger ("watch this" / "tell me when this finishes").
+            if step_idx == 0 && crate::shortcuts::is_watch_command(&active_goal) {
+                self.watch_eye.start(
+                    self.privacy.redact_text(&active_goal),
+                    crate::watch::WatchCondition::ScreenStabilized {
+                        stable_polls_required: 3,
+                    },
+                    now_utc_secs,
+                    crate::watch::DEFAULT_WATCH_TTL_SECS,
+                );
+                let reply =
+                    "Watching this window locally ($0) — I'll notify you once activity stabilizes."
+                        .to_string();
+                {
+                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                    inner.last_reply = reply.clone();
+                    if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
+                        inner.state = next;
+                    }
+                }
+                on_progress(AgentProgressEvent::Completed {
+                    reply,
+                    steps_executed: 0,
+                });
+                return self.snapshot(now_utc_secs);
+            }
+
             // Capture redacted screenshot when available; fail-closed on PrivacyBlocked.
-            let res_mode = if last_screen_changed {
+            let is_deictic =
+                step_idx == 0 && crate::shortcuts::is_deictic_closeup_query(&active_goal);
+            let res_mode = if is_deictic {
+                ResolutionMode::Detail
+            } else if last_screen_changed {
                 ResolutionMode::Routine
             } else {
                 ResolutionMode::Detail
             };
             let vision_frame = match self.platform.capture_screenshot(&self.privacy, None) {
-                Ok(buf) => match encode_screenshot_for_llm(&buf, res_mode, None) {
-                    Ok(frame) => {
-                        let changed = screen_changed(
-                            last_dhash,
-                            frame.dhash,
-                            DEFAULT_SCREEN_CHANGE_THRESHOLD,
-                        );
-                        last_screen_changed = changed;
-                        last_dhash = Some(frame.dhash);
-                        on_progress(AgentProgressEvent::VisionCaptured {
-                            step: step_idx + 1,
-                            width: frame.width,
-                            height: frame.height,
-                            png_bytes: frame.png_bytes,
-                            screen_changed: changed,
-                        });
-                        Some(frame)
+                Ok(buf) => {
+                    let closeup_center = if is_deictic {
+                        Some(((buf.width / 2) as i32, (buf.height / 2) as i32))
+                    } else {
+                        None
+                    };
+                    match encode_screenshot_for_llm(&buf, res_mode, closeup_center) {
+                        Ok(frame) => {
+                            let changed = screen_changed(
+                                last_dhash,
+                                frame.dhash,
+                                DEFAULT_SCREEN_CHANGE_THRESHOLD,
+                            );
+                            last_screen_changed = changed;
+                            last_dhash = Some(frame.dhash);
+                            on_progress(AgentProgressEvent::VisionCaptured {
+                                step: step_idx + 1,
+                                width: frame.width,
+                                height: frame.height,
+                                png_bytes: frame.png_bytes,
+                                screen_changed: changed,
+                            });
+                            Some(frame)
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
-                },
+                }
                 Err(PlatformError::PrivacyBlocked(pe)) => {
                     return Err(CoreError::Platform(PlatformError::PrivacyBlocked(pe)));
                 }
@@ -1219,6 +1293,7 @@ impl AgentEngine {
     }
 
     pub fn global_kill_switch(&self) {
+        self.watch_eye.cancel();
         self.pause_requested.store(false, Ordering::SeqCst);
         let _ = self
             .platform

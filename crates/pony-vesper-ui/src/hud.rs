@@ -180,6 +180,12 @@ pub struct HudViewModel {
     pub onboarding_step: OnboardingStep,
     pub onboarding_completed: bool,
     pub hud_visible: bool,
+    /// Quantized live microphone RMS audio level (`0..=100`) for the `StatusPill` waveform meter.
+    pub mic_rms_percent: u8,
+    /// Redacted live partial transcript caption (`HeardLine`) shown in `StatusPill`.
+    pub heard_line_redacted: String,
+    /// Whether a `$0` local `WatchEye` background monitor is active.
+    pub is_watching: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +204,7 @@ pub enum HudCommand {
     PauseGoal,
     SteerGoal(String),
     ClearAnnotations,
+    CancelWatch,
     ToggleExpand,
     ToggleVisibility,
     CycleDockPosition,
@@ -227,6 +234,9 @@ pub struct UiController {
     onboarding_step: OnboardingStep,
     onboarding_completed: bool,
     hud_visible: bool,
+    mic_rms_percent: u8,
+    heard_line_redacted: String,
+    pending_watch_tts: Option<String>,
     settings: SettingsViewModel,
     chat_history: Vec<ChatEntry>,
     demo_annotations: Vec<GuideAnnotation>,
@@ -267,6 +277,9 @@ impl UiController {
             onboarding_step: OnboardingStep::Welcome,
             onboarding_completed: true,
             hud_visible: true,
+            mic_rms_percent: 0,
+            heard_line_redacted: String::new(),
+            pending_watch_tts: None,
             settings,
             chat_history: Vec::new(),
             demo_annotations: Vec::new(),
@@ -310,6 +323,22 @@ impl UiController {
         if !trimmed.is_empty() {
             self.voice_status_redacted = self.redact_text(trimmed);
         }
+    }
+
+    /// Updates the quantized live microphone RMS waveform level (`0.0..=1.0` -> `0..=100`).
+    pub fn set_mic_rms_level(&mut self, level: f32) {
+        let pct = if level.is_finite() {
+            (level.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            0
+        };
+        self.mic_rms_percent = pct;
+    }
+
+    /// Takes any pending redacted `WatchEye` completion message to be spoken via TTS
+    /// *outside* the `UiController` mutex lock.
+    pub fn take_pending_watch_tts(&mut self) -> Option<String> {
+        self.pending_watch_tts.take()
     }
 
     pub fn settings_view(&self) -> &SettingsViewModel {
@@ -362,6 +391,7 @@ impl UiController {
         raw_partial: &str,
         now_utc_secs: u64,
     ) -> Result<HudViewModel, UiError> {
+        self.heard_line_redacted = self.redact_text(raw_partial.trim());
         let act = self.voice.on_partial_transcript(
             raw_partial,
             now_utc_secs,
@@ -407,6 +437,7 @@ impl UiController {
         raw_final: &str,
         now_utc_secs: u64,
     ) -> Option<(String, TriggerSource)> {
+        self.heard_line_redacted.clear();
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
                 self.push_chat(ChatRole::User, &command);
@@ -694,6 +725,24 @@ impl UiController {
                 TrayMenuAction::Quit => return Some(TrayMenuAction::Quit),
             }
         }
+        match self.engine.poll_watch(now_utc_secs) {
+            pony_vesper_core::WatchPollOutcome::Triggered {
+                notification_redacted,
+            } => {
+                self.step_status = notification_redacted.clone();
+                self.push_chat(ChatRole::Assistant, &notification_redacted);
+                self.pending_watch_tts = Some(notification_redacted);
+            }
+            pony_vesper_core::WatchPollOutcome::TimedOut => {
+                self.step_status = "Watch timed out".to_string();
+                self.push_chat(ChatRole::System, "Watch timed out.");
+            }
+            pony_vesper_core::WatchPollOutcome::PausedPrivacy => {
+                self.step_status = "Watch paused (sensitive window)".to_string();
+            }
+            pony_vesper_core::WatchPollOutcome::Idle
+            | pony_vesper_core::WatchPollOutcome::Watching { .. } => {}
+        }
         None
     }
 
@@ -776,6 +825,9 @@ impl UiController {
                 self.tts.stop();
                 self.overlay_canvas.clear();
                 self.demo_annotations.clear();
+                self.heard_line_redacted.clear();
+                self.mic_rms_percent = 0;
+                self.pending_watch_tts = None;
                 let _ = self.ink_overlay.clear();
                 self.step_status = "Stopped".to_string();
                 self.push_chat(ChatRole::System, "Interrupted.");
@@ -849,6 +901,12 @@ impl UiController {
                 self.engine.clear_annotations();
                 self.demo_annotations.clear();
                 let _ = self.ink_overlay.clear();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::CancelWatch => {
+                self.engine.cancel_watch();
+                self.pending_watch_tts = None;
+                self.step_status = "Watch cancelled".to_string();
                 self.refresh(now_utc_secs)
             }
             HudCommand::OpenOnboarding => {
@@ -1034,6 +1092,9 @@ impl UiController {
             onboarding_step: self.onboarding_step,
             onboarding_completed: self.onboarding_completed,
             hud_visible: self.hud_visible,
+            mic_rms_percent: self.mic_rms_percent,
+            heard_line_redacted: self.heard_line_redacted.clone(),
+            is_watching: self.engine.is_watching(),
         }
     }
 }
