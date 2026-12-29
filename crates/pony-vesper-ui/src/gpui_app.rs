@@ -1590,6 +1590,7 @@ impl PonyVesperHudView {
                     )
                     .child(div().text_color(rgb(TEXT_SECONDARY)).truncate().child(
                         if !self.snapshot.heard_line_redacted.is_empty()
+                            && !self.snapshot.voice_muted
                             && !self.snapshot.is_running_goal
                         {
                             format!("“{}”", self.snapshot.heard_line_redacted)

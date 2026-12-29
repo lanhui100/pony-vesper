@@ -896,5 +896,14 @@ mod tests {
             .on_voice_partial("ambient speech while muted", 3_006)
             .unwrap_or_else(|e| panic!("err: {e}"));
         assert!(vm_after_muted_partial.heard_line_redacted.is_empty());
+
+        // 4) apply_watch_outcome sets step_status & pending_watch_tts cleanly.
+        ctrl.apply_watch_outcome(pony_vesper_core::WatchPollOutcome::Triggered {
+            notification_redacted: "Watch complete: build done".into(),
+        });
+        assert_eq!(
+            ctrl.take_pending_watch_tts().as_deref(),
+            Some("Watch complete: build done")
+        );
     }
 }

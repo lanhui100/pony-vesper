@@ -378,7 +378,11 @@ impl UiController {
     }
 
     pub fn refresh(&mut self, now_utc_secs: u64) -> Result<HudViewModel, UiError> {
+        let was_active = self.voice.state() != VoiceState::Sleeping;
         self.voice.tick_idle(now_utc_secs);
+        if was_active && self.voice.state() == VoiceState::Sleeping {
+            self.heard_line_redacted.clear();
+        }
         self.overlay_canvas.prune_expired(now_utc_secs);
         let snap = self.engine.snapshot(now_utc_secs)?;
         self.sync_tray_and_overlay(&snap);
@@ -397,12 +401,9 @@ impl UiController {
             self.engine.privacy_shield(),
         );
         if let VoiceAction::PreviewOnly(preview) = act {
-            let clean: String = preview
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(72)
-                .collect();
-            self.heard_line_redacted = self.redact_text(clean.trim());
+            let clean_full: String = preview.chars().filter(|c| !c.is_control()).collect();
+            let redacted = self.redact_text(clean_full.trim());
+            self.heard_line_redacted = redacted.chars().take(72).collect();
             let _ = self.engine.handle_partial_transcript(&preview);
         }
         self.refresh(now_utc_secs)
@@ -730,7 +731,12 @@ impl UiController {
                 TrayMenuAction::Quit => return Some(TrayMenuAction::Quit),
             }
         }
-        match self.engine.poll_watch(now_utc_secs) {
+        None
+    }
+
+    /// Applies a `WatchEye` poll outcome computed off the UI thread.
+    pub fn apply_watch_outcome(&mut self, outcome: pony_vesper_core::WatchPollOutcome) {
+        match outcome {
             pony_vesper_core::WatchPollOutcome::Triggered {
                 notification_redacted,
             } => {
@@ -748,7 +754,6 @@ impl UiController {
             pony_vesper_core::WatchPollOutcome::Idle
             | pony_vesper_core::WatchPollOutcome::Watching { .. } => {}
         }
-        None
     }
 
     pub fn handle_command(
