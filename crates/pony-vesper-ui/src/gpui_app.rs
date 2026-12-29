@@ -1885,9 +1885,9 @@ impl Render for PonyVesperHudView {
                                             .child("Approve")
                                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                                 let _ = this.dispatch(
-                                                    HudCommand::ApproveConfirmation(
-                                                        token_id.clone(),
-                                                    ),
+                                                    HudCommand::ApproveConfirmation {
+                                                        token_id: token_id.clone(),
+                                                    },
                                                     cx,
                                                 );
                                             })),
