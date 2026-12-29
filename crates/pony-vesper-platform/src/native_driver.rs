@@ -687,7 +687,7 @@ impl PlatformDriver for NativePlatformDriver {
             None => None,
         };
 
-        let raw = os_backend::capture_raw_screenshot(privacy)?;
+        let raw = os_backend::capture_raw_screenshot(privacy, &self.safe_env)?;
         Ok(privacy.redact_screenshot(raw)?)
     }
 
@@ -1379,6 +1379,42 @@ mod os_backend {
         ctx.regions
     }
 
+    struct ScreenDcGuard(Hdc);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases DC acquired from `GetDC(null_mut())`.
+                unsafe {
+                    ReleaseDC(null_mut(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(Hdc);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Deletes compatible DC created by `CreateCompatibleDC`.
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(Hbitmap);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Deletes bitmap created by `CreateCompatibleBitmap`.
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
     /// Captures a single window via `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)`.
     #[allow(dead_code)]
     pub fn capture_window_printwindow(hwnd: Hwnd) -> Result<ScreenshotBuffer, PlatformError> {
@@ -1395,36 +1431,30 @@ mod os_backend {
                 "empty window bounds for PrintWindow".into(),
             ));
         }
-        // SAFETY: GDI handles are checked and released via RAII guards.
+        let pixel_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| PlatformError::Io("PrintWindow buffer overflow".into()))?;
+        // SAFETY: All GDI handles are checked for null and released via RAII guards.
         unsafe {
-            let screen_dc = GetDC(null_mut());
-            if screen_dc.is_null() {
+            let screen_dc = ScreenDcGuard(GetDC(null_mut()));
+            if screen_dc.0.is_null() {
                 return Err(PlatformError::Io("GetDC failed".into()));
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
+            let mem_dc = MemDcGuard(CreateCompatibleDC(screen_dc.0));
+            if mem_dc.0.is_null() {
                 return Err(PlatformError::Io("CreateCompatibleDC failed".into()));
             }
-            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-            if bitmap.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
+            let bitmap = BitmapGuard(CreateCompatibleBitmap(screen_dc.0, width, height));
+            if bitmap.0.is_null() {
                 return Err(PlatformError::Io("CreateCompatibleBitmap failed".into()));
             }
-            let old_obj = SelectObject(mem_dc, bitmap);
-            let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-            SelectObject(mem_dc, old_obj);
+            let old_obj = SelectObject(mem_dc.0, bitmap.0);
+            let ok = PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT);
+            SelectObject(mem_dc.0, old_obj);
             if ok == 0 {
-                DeleteObject(bitmap);
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
                 return Err(PlatformError::Io("PrintWindow failed".into()));
             }
-            let pixel_bytes = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| PlatformError::Io("PrintWindow buffer overflow".into()))?;
             let mut bgra = vec![0u8; pixel_bytes];
             let mut bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
@@ -1443,17 +1473,14 @@ mod os_backend {
                 bmi_colors: [0],
             };
             let rows = GetDIBits(
-                mem_dc,
-                bitmap,
+                mem_dc.0,
+                bitmap.0,
                 0,
                 height as u32,
                 bgra.as_mut_ptr().cast::<c_void>(),
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            DeleteObject(bitmap);
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
             if rows == 0 {
                 return Err(PlatformError::Io("GetDIBits failed for PrintWindow".into()));
             }
@@ -1472,41 +1499,9 @@ mod os_backend {
 
     pub fn capture_raw_screenshot(
         privacy: &PrivacyShield,
+        _safe_env: &[(String, String)],
     ) -> Result<ScreenshotBuffer, PlatformError> {
         ensure_dpi_awareness();
-        struct ScreenDcGuard(Hdc);
-        impl Drop for ScreenDcGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Releases DC acquired from `GetDC(null_mut())`.
-                    unsafe {
-                        ReleaseDC(null_mut(), self.0);
-                    }
-                }
-            }
-        }
-        struct MemDcGuard(Hdc);
-        impl Drop for MemDcGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Deletes compatible DC created by `CreateCompatibleDC`.
-                    unsafe {
-                        DeleteDC(self.0);
-                    }
-                }
-            }
-        }
-        struct BitmapGuard(Hbitmap);
-        impl Drop for BitmapGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Deletes bitmap created by `CreateCompatibleBitmap`.
-                    unsafe {
-                        DeleteObject(self.0);
-                    }
-                }
-            }
-        }
 
         // Capture full virtual desktop so multi-monitor coordinates match `click()`.
         let (vx, vy, width, height) = virtual_screen_rect();
@@ -1802,8 +1797,26 @@ mod os_backend {
 
     pub fn capture_raw_screenshot(
         _privacy: &PrivacyShield,
+        safe_env: &[(String, String)],
     ) -> Result<ScreenshotBuffer, PlatformError> {
-        let path = std::env::temp_dir().join(format!("pony-vesper-cap-{}.bmp", std::process::id()));
+        let temp_base = ["TMPDIR", "TEMP", "TMP"]
+            .iter()
+            .find_map(|key| {
+                safe_env
+                    .iter()
+                    .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                    .map(|(_, v)| v.as_str())
+            })
+            .unwrap_or("/tmp");
+        let nonce_bytes = super::generate_random_bytes_32();
+        let mut nonce_hex = String::with_capacity(32);
+        for b in &nonce_bytes[..16] {
+            let _ = std::fmt::Write::write_fmt(&mut nonce_hex, format_args!("{b:02x}"));
+        }
+        let path = std::path::PathBuf::from(temp_base).join(format!(
+            "pony-vesper-cap-{}-{nonce_hex}.bmp",
+            std::process::id()
+        ));
         let status = Command::new("screencapture")
             .arg("-x")
             .arg("-t")
@@ -1944,6 +1957,7 @@ mod os_backend {
 
     pub fn capture_raw_screenshot(
         _privacy: &PrivacyShield,
+        _safe_env: &[(String, String)],
     ) -> Result<ScreenshotBuffer, PlatformError> {
         Err(PlatformError::Io(
             "Linux screenshot capture requires an X11/Wayland capture tool".into(),

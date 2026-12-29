@@ -312,18 +312,29 @@ mod win32_impl {
                     let tid = unsafe { GetCurrentThreadId() };
 
                     {
-                        if let Ok(mut guard) = HOOK_STATE.lock() {
-                            *guard = Some(HookState {
-                                monitor_id,
-                                synthetic_tag,
-                                generation: Arc::clone(&generation),
-                                last_synthetic_mouse_ms,
-                                last_mouse_pos: None,
-                                last_esc_ms: None,
-                                esc_is_down: false,
-                                hotkey_tx: hotkey_tx.clone(),
-                            });
+                        let mut guard = match HOOK_STATE.lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                let _ = ready_tx
+                                    .send(Err("win32 hook state mutex poisoned".to_string()));
+                                return;
+                            }
+                        };
+                        if guard.is_some() {
+                            let _ = ready_tx
+                                .send(Err("Win32InputMonitor is already running".to_string()));
+                            return;
                         }
+                        *guard = Some(HookState {
+                            monitor_id,
+                            synthetic_tag,
+                            generation: Arc::clone(&generation),
+                            last_synthetic_mouse_ms,
+                            last_mouse_pos: None,
+                            last_esc_ms: None,
+                            esc_is_down: false,
+                            hotkey_tx: hotkey_tx.clone(),
+                        });
                     }
 
                     // Register global hotkeys (best-effort; another app may own one shortcut).
@@ -414,10 +425,19 @@ mod win32_impl {
                     PlatformError::Io(format!("failed spawning win32 hook thread: {e}"))
                 })?;
 
-            let thread_id = ready_rx
-                .recv()
-                .map_err(|_| PlatformError::Io("win32 hook thread exited before ready".into()))?
-                .map_err(PlatformError::Io)?;
+            let thread_id = match ready_rx.recv() {
+                Ok(Ok(tid)) => tid,
+                Ok(Err(msg)) => {
+                    let _ = join_handle.join();
+                    return Err(PlatformError::Io(msg));
+                }
+                Err(_) => {
+                    let _ = join_handle.join();
+                    return Err(PlatformError::Io(
+                        "win32 hook thread exited before ready".into(),
+                    ));
+                }
+            };
 
             Ok(Self {
                 thread_id,
