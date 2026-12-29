@@ -1,7 +1,8 @@
 //! Real OS `PlatformDriver` implementation for Windows (Win32 FFI), macOS, and Linux.
 //!
-//! Pure-`std` helpers (TOCTOU hashing, coordinate normalization, key mapping, BMP decoding,
-//! and argv/env validation) are always compiled and unit-tested offline.
+//! Pure-`std` helpers (TOCTOU hashing, virtual-desktop coordinate normalization, extended key
+//! mapping, UTF-16 surrogate-safe typing chunker, scroll clamping, UWP AUMID detection, BMP
+//! decoding, and argv/env validation) are always compiled and unit-tested offline.
 //! The live `NativePlatformDriver` is enabled under `#[cfg(feature = "os-native")]`.
 
 use pony_vesper_safety::{hex_encode, sha256};
@@ -24,6 +25,14 @@ use crate::driver::{
     CaptureHideGuard, ExecutionReceipt, ObservedInputEvent, OverlayWindowExt, PlatformDriver,
     PlatformError, UiNode, UiTreeSnapshot,
 };
+#[cfg(feature = "os-native")]
+use crate::win32_hooks::GlobalHotkeyEvent;
+
+/// Maximum UTF-16 code units sent in a single `SendInput` batch for `TypeText`.
+pub const TYPE_TEXT_MAX_UTF16_CHUNK: usize = 24;
+
+/// Maximum scroll wheel notches per axis in a single scroll action (prevents overflow/runaway).
+pub const MAX_SCROLL_NOTCHES: i32 = 20;
 
 /// Allowlisted non-secret environment variable names safe to forward to child processes.
 pub const SAFE_CHILD_ENV_ALLOWLIST: &[&str] = &[
@@ -55,6 +64,22 @@ pub const SAFE_CHILD_ENV_ALLOWLIST: &[&str] = &[
     "PUBLIC",
 ];
 
+/// Win32 Virtual-Key mapping including whether `KEYEVENTF_EXTENDEDKEY` is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32KeySpec {
+    pub vk: u16,
+    pub extended: bool,
+}
+
+/// Planned segment for `TypeText` input dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeTextSegment {
+    /// Emit a real `VK_RETURN` keypress instead of a Unicode newline code unit.
+    ReturnKey,
+    /// Emit a contiguous slice of UTF-16 code units without splitting any surrogate pair.
+    UnicodeChunk(Vec<u16>),
+}
+
 /// Computes a deterministic SHA-256 UI state hash for TOCTOU binding.
 pub fn compute_ui_state_hash(
     pid: u32,
@@ -75,59 +100,171 @@ pub fn compute_ui_state_hash(
     hex_encode(&sha256(&payload))
 }
 
-/// Normalizes screen coordinates `(x, y)` into Win32 `MOUSEEVENTF_ABSOLUTE` range `[0, 65535]`.
-pub fn normalize_abs_coord(coord: i32, screen_extent: i32) -> i32 {
-    if screen_extent <= 1 {
+/// Normalizes a virtual-desktop coordinate (`coord` in `[origin, origin + extent - 1]`)
+/// into Win32 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` range `[0, 65535]`.
+pub fn normalize_virtual_desktop_coord(coord: i32, origin: i32, extent: i32) -> i32 {
+    if extent <= 1 {
         return 0;
     }
-    let clamped = i64::from(coord).clamp(0, i64::from(screen_extent - 1));
-    let denom = i64::from(screen_extent - 1);
-    ((clamped * 65_535 + denom / 2) / denom) as i32
+    let rel = i64::from(coord) - i64::from(origin);
+    let max_rel = i64::from(extent - 1);
+    let clamped = rel.clamp(0, max_rel);
+    ((clamped * 65_535 + max_rel / 2) / max_rel) as i32
 }
 
-/// Maps a canonical key name (case-insensitive) to a Win32 Virtual-Key code (`VK_*`).
-pub fn key_name_to_vk(name: &str) -> Option<u16> {
+/// Normalizes primary-screen coordinates `(x, y)` into Win32 `MOUSEEVENTF_ABSOLUTE` range `[0, 65535]`.
+pub fn normalize_abs_coord(coord: i32, screen_extent: i32) -> i32 {
+    normalize_virtual_desktop_coord(coord, 0, screen_extent)
+}
+
+/// Clamps scroll wheel notch deltas to `[-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES]`.
+pub fn clamp_scroll_notches(delta: i32) -> i32 {
+    delta.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES)
+}
+
+/// Maps a canonical key name (case-insensitive) to a Win32 Virtual-Key code and extended-key flag.
+///
+/// Mirrors Benson's Windows key mapping:
+/// - Navigation/editing/arrow/PrintScreen/Win/Right-Ctrl/Right-Alt set `extended = true`.
+/// - Cross-platform `"cmd"`/`"command"` map to `VK_LCONTROL` (`0xA2`) on Windows while
+///   `"win"`/`"super"`/`"meta"`/`"lwin"` map to `VK_LWIN` (`0x5B`, extended).
+pub fn key_name_to_vk_spec(name: &str) -> Option<Win32KeySpec> {
     let trimmed = name.trim();
     if trimmed.len() == 1 {
         let b = trimmed.as_bytes()[0].to_ascii_uppercase();
         if b.is_ascii_alphanumeric() {
-            return Some(u16::from(b));
+            return Some(Win32KeySpec {
+                vk: u16::from(b),
+                extended: false,
+            });
         }
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "enter" | "return" => Some(0x0D),
-        "esc" | "escape" => Some(0x1B),
-        "tab" => Some(0x09),
-        "backspace" | "bksp" => Some(0x08),
-        "space" => Some(0x20),
-        "delete" | "del" => Some(0x2E),
-        "insert" | "ins" => Some(0x2D),
-        "home" => Some(0x24),
-        "end" => Some(0x23),
-        "pageup" | "pgup" => Some(0x21),
-        "pagedown" | "pgdn" => Some(0x22),
-        "left" => Some(0x25),
-        "up" => Some(0x26),
-        "right" => Some(0x27),
-        "down" => Some(0x28),
-        "shift" | "lshift" => Some(0x10),
-        "ctrl" | "control" | "lctrl" => Some(0x11),
-        "alt" | "option" | "lalt" => Some(0x12),
-        "win" | "meta" | "super" | "cmd" | "command" | "lwin" => Some(0x5B),
-        "f1" => Some(0x70),
-        "f2" => Some(0x71),
-        "f3" => Some(0x72),
-        "f4" => Some(0x73),
-        "f5" => Some(0x74),
-        "f6" => Some(0x75),
-        "f7" => Some(0x76),
-        "f8" => Some(0x77),
-        "f9" => Some(0x78),
-        "f10" => Some(0x79),
-        "f11" => Some(0x7A),
-        "f12" => Some(0x7B),
-        _ => None,
+    let (vk, extended) = match trimmed.to_ascii_lowercase().as_str() {
+        "enter" | "return" => (0x0D, false),
+        "esc" | "escape" => (0x1B, false),
+        "tab" => (0x09, false),
+        "backspace" | "bksp" => (0x08, false),
+        "space" => (0x20, false),
+        "delete" | "del" => (0x2E, true),
+        "insert" | "ins" => (0x2D, true),
+        "home" => (0x24, true),
+        "end" => (0x23, true),
+        "pageup" | "pgup" => (0x21, true),
+        "pagedown" | "pgdn" => (0x22, true),
+        "left" => (0x25, true),
+        "up" => (0x26, true),
+        "right" => (0x27, true),
+        "down" => (0x28, true),
+        "printscreen" | "prtsc" => (0x2C, true),
+        "shift" | "lshift" => (0xA0, false),
+        "rshift" => (0xA1, false),
+        "ctrl" | "control" | "lctrl" | "cmd" | "command" => (0xA2, false),
+        "rctrl" | "rcontrol" => (0xA3, true),
+        "alt" | "option" | "lalt" => (0xA4, false),
+        "ralt" | "roption" | "rmenu" => (0xA5, true),
+        "win" | "meta" | "super" | "lwin" => (0x5B, true),
+        "rwin" => (0x5C, true),
+        "f1" => (0x70, false),
+        "f2" => (0x71, false),
+        "f3" => (0x72, false),
+        "f4" => (0x73, false),
+        "f5" => (0x74, false),
+        "f6" => (0x75, false),
+        "f7" => (0x76, false),
+        "f8" => (0x77, false),
+        "f9" => (0x78, false),
+        "f10" => (0x79, false),
+        "f11" => (0x7A, false),
+        "f12" => (0x7B, false),
+        _ => return None,
+    };
+    Some(Win32KeySpec { vk, extended })
+}
+
+/// Maps a canonical key name (case-insensitive) to a Win32 Virtual-Key code (`VK_*`).
+pub fn key_name_to_vk(name: &str) -> Option<u16> {
+    key_name_to_vk_spec(name).map(|spec| spec.vk)
+}
+
+/// Plans `TypeText` into newline `VK_RETURN` events and UTF-16 chunks of at most `max_chunk_units`
+/// code units, normalizing `\r\n`/`\r` to `\n` and never splitting a UTF-16 surrogate pair.
+pub fn plan_type_text_segments(text: &str, max_chunk_units: usize) -> Vec<TypeTextSegment> {
+    let limit = max_chunk_units.max(2);
+    let mut segments = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            if !current.is_empty() {
+                segments.push(TypeTextSegment::UnicodeChunk(std::mem::take(&mut current)));
+            }
+            segments.push(TypeTextSegment::ReturnKey);
+            continue;
+        }
+        if ch == '\n' {
+            if !current.is_empty() {
+                segments.push(TypeTextSegment::UnicodeChunk(std::mem::take(&mut current)));
+            }
+            segments.push(TypeTextSegment::ReturnKey);
+            continue;
+        }
+
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if current.len() + encoded.len() > limit && !current.is_empty() {
+            segments.push(TypeTextSegment::UnicodeChunk(std::mem::take(&mut current)));
+        }
+        current.extend_from_slice(encoded);
     }
+
+    if !current.is_empty() {
+        segments.push(TypeTextSegment::UnicodeChunk(current));
+    }
+    segments
+}
+
+const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
+
+fn extract_uwp_aumid_body(app: &str) -> Option<&str> {
+    let trimmed = app.trim();
+    let body = match trimmed.get(..APPS_FOLDER_PREFIX.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(APPS_FOLDER_PREFIX) => {
+            trimmed.get(APPS_FOLDER_PREFIX.len()..)?
+        }
+        _ => trimmed,
+    };
+    if body.is_empty()
+        || !body.bytes().all(|b| b.is_ascii_graphic())
+        || body.contains("..")
+        || body.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '/' | ' ' | '"' | '\'' | ',' | ';' | '&' | '|' | '<' | '>'
+            )
+        })
+    {
+        return None;
+    }
+    let (pkg, app_id) = body.split_once('!')?;
+    if pkg.is_empty() || app_id.is_empty() || !pkg.contains('_') || app_id.contains('!') {
+        return None;
+    }
+    Some(body)
+}
+
+/// Returns `true` when `app` looks like a Windows Store/UWP AppUserModelID or `shell:AppsFolder\` target.
+pub fn is_uwp_aumid(app: &str) -> bool {
+    extract_uwp_aumid_body(app).is_some()
+}
+
+/// Formats a Store/UWP AUMID into an `explorer.exe` `shell:AppsFolder\<aumid>` argument.
+pub fn uwp_launch_arg(app: &str) -> Option<String> {
+    let body = extract_uwp_aumid_body(app)?;
+    Some(format!("{APPS_FOLDER_PREFIX}{body}"))
 }
 
 /// Validates that an executable or application identifier has no NUL or control characters.
@@ -202,9 +339,13 @@ pub fn decode_uncompressed_bmp_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>),
 #[cfg(feature = "os-native")]
 pub struct NativePlatformDriver {
     synthetic_tag: u64,
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
     safe_env: Vec<(String, String)>,
     privacy: Arc<PrivacyShield>,
+    #[cfg(target_os = "windows")]
+    last_synthetic_mouse_ms: Arc<AtomicU64>,
+    #[cfg(target_os = "windows")]
+    input_monitor: Option<crate::win32_hooks::Win32InputMonitor>,
 }
 
 #[cfg(feature = "os-native")]
@@ -228,6 +369,9 @@ impl NativePlatformDriver {
         safe_env: Vec<(String, String)>,
         privacy: Arc<PrivacyShield>,
     ) -> Self {
+        #[cfg(target_os = "windows")]
+        os_backend::ensure_dpi_awareness();
+
         let rnd = generate_random_bytes_32();
         let mut tag = u64::from_le_bytes([
             rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7],
@@ -235,11 +379,62 @@ impl NativePlatformDriver {
         if tag == 0 {
             tag = 0x504F_4E59_5645_5350;
         }
+        let generation = Arc::new(AtomicU64::new(1));
+
+        #[cfg(target_os = "windows")]
+        let last_synthetic_mouse_ms = Arc::new(AtomicU64::new(0));
+        #[cfg(target_os = "windows")]
+        let input_monitor = crate::win32_hooks::Win32InputMonitor::start(
+            tag,
+            Arc::clone(&generation),
+            Arc::clone(&last_synthetic_mouse_ms),
+        )
+        .ok();
+
         Self {
             synthetic_tag: tag,
-            generation: AtomicU64::new(1),
+            generation,
             safe_env,
             privacy,
+            #[cfg(target_os = "windows")]
+            last_synthetic_mouse_ms,
+            #[cfg(target_os = "windows")]
+            input_monitor,
+        }
+    }
+
+    /// Non-blocking poll for global hotkeys (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Alt+Esc`, double-`Esc`).
+    pub fn poll_global_hotkey(&self) -> Option<GlobalHotkeyEvent> {
+        #[cfg(target_os = "windows")]
+        {
+            self.input_monitor
+                .as_ref()
+                .and_then(|mon| mon.try_recv_hotkey())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    fn target_context_from_info(id: WindowIdentity, window_id: u64) -> TargetContext {
+        let ui_state_hash = compute_ui_state_hash(
+            id.pid,
+            window_id,
+            &id.process_path,
+            &id.window_title,
+            &id.window_class,
+        );
+        TargetContext {
+            pid: id.pid,
+            process_path: id.process_path,
+            window_id,
+            window_title: id.window_title,
+            url_domain: None,
+            element_role: None,
+            element_label: None,
+            is_password_field: false,
+            ui_state_hash,
         }
     }
 
@@ -262,6 +457,12 @@ impl NativePlatformDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         self.apply_safe_env(&mut cmd);
         cmd.spawn()
             .map_err(|e| PlatformError::Io(format!("failed to spawn '{prog}': {e}")))?;
@@ -285,9 +486,29 @@ impl NativePlatformDriver {
         }
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            // Store/UWP apps launch via `explorer.exe shell:AppsFolder\<aumid>` without shell parsing.
+            if let Some(uwp_target) = uwp_launch_arg(app) {
+                let mut explorer = Command::new("explorer.exe");
+                explorer
+                    .arg(&uwp_target)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                self.apply_safe_env(&mut explorer);
+                explorer.spawn().map_err(|e| {
+                    PlatformError::Io(format!("failed to open UWP app '{app}': {e}"))
+                })?;
+                return Ok(());
+            }
+
             // Direct spawn without shell interpolation; falls back to explorer.exe for app names.
             let mut direct = Command::new(app);
             direct
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -298,6 +519,7 @@ impl NativePlatformDriver {
             let mut explorer = Command::new("explorer.exe");
             explorer
                 .arg(app)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -343,24 +565,7 @@ impl PlatformDriver for NativePlatformDriver {
 
     fn active_target_context(&self) -> Result<TargetContext, PlatformError> {
         let (id, window_id) = os_backend::active_window_info()?;
-        let ui_state_hash = compute_ui_state_hash(
-            id.pid,
-            window_id,
-            &id.process_path,
-            &id.window_title,
-            &id.window_class,
-        );
-        Ok(TargetContext {
-            pid: id.pid,
-            process_path: id.process_path,
-            window_id,
-            window_title: id.window_title,
-            url_domain: None,
-            element_role: None,
-            element_label: None,
-            is_password_field: false,
-            ui_state_hash,
-        })
+        Ok(Self::target_context_from_info(id, window_id))
     }
 
     fn capture_screenshot(
@@ -388,9 +593,9 @@ impl PlatformDriver for NativePlatformDriver {
     }
 
     fn read_ui_tree(&self, privacy: &PrivacyShield) -> Result<UiTreeSnapshot, PlatformError> {
-        let id = self.active_window_identity()?;
+        let (id, window_id) = os_backend::active_window_info()?;
         privacy.check_window_allowed(&id)?;
-        let context = self.active_target_context()?;
+        let context = Self::target_context_from_info(id, window_id);
         let bounds = os_backend::active_window_bounds().unwrap_or((0, 0, 0, 0));
         let root_node = UiNode {
             role: "window".to_string(),
@@ -418,10 +623,10 @@ impl PlatformDriver for NativePlatformDriver {
             });
         }
 
-        // Live TOCTOU + fail-closed PrivacyShield re-verification before side effects.
-        let live_id = self.active_window_identity()?;
+        // Single atomic OS foreground query for both fail-closed PrivacyShield and TOCTOU check.
+        let (live_id, live_window_id) = os_backend::active_window_info()?;
         self.privacy.check_window_allowed(&live_id)?;
-        let live_ctx = self.active_target_context()?;
+        let live_ctx = Self::target_context_from_info(live_id, live_window_id);
         if live_ctx.pid != approved.target_pid()
             || live_ctx.window_id != approved.window_id()
             || live_ctx.ui_state_hash != approved.ui_state_hash()
@@ -444,7 +649,18 @@ impl PlatformDriver for NativePlatformDriver {
         match approved.action() {
             Action::Screenshot | Action::ReadUiTree => {}
             Action::Click { x, y, button } => {
-                os_backend::click(*x, *y, *button, self.synthetic_tag)?;
+                #[cfg(target_os = "windows")]
+                {
+                    self.last_synthetic_mouse_ms
+                        .store(crate::win32_hooks::monotonic_millis(), Ordering::Relaxed);
+                }
+                let res = os_backend::click(*x, *y, *button, self.synthetic_tag);
+                #[cfg(target_os = "windows")]
+                {
+                    self.last_synthetic_mouse_ms
+                        .store(crate::win32_hooks::monotonic_millis(), Ordering::Relaxed);
+                }
+                res?;
             }
             Action::TypeText { text } => {
                 os_backend::type_text(text, self.synthetic_tag)?;
@@ -496,10 +712,16 @@ mod os_backend {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
+    use std::sync::Once;
+    use std::thread;
+    use std::time::Duration;
 
     use pony_vesper_safety::{MouseButton, ScreenshotBuffer, WindowIdentity};
 
-    use super::{key_name_to_vk, normalize_abs_coord};
+    use super::{
+        clamp_scroll_notches, key_name_to_vk_spec, normalize_virtual_desktop_coord,
+        plan_type_text_segments, TypeTextSegment, Win32KeySpec, TYPE_TEXT_MAX_UTF16_CHUNK,
+    };
     use crate::driver::PlatformError;
 
     type Hwnd = *mut c_void;
@@ -511,6 +733,11 @@ mod os_backend {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const SRCCOPY: u32 = 0x00CC_0020;
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
@@ -527,10 +754,14 @@ mod os_backend {
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+    const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const KEYEVENTF_UNICODE: u32 = 0x0004;
+    const MAPVK_VK_TO_VSC: u32 = 0;
 
     const WHEEL_DELTA: i32 = 120;
 
@@ -599,8 +830,17 @@ mod os_backend {
         bmi_colors: [u32; 1],
     }
 
+    const _: () = assert!(size_of::<BitmapInfoHeader>() == 40);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<MouseInput>() == 32);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<KeybdInput>() == 24);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<Input>() == 40);
+
     #[link(name = "user32")]
     extern "system" {
+        fn SetProcessDpiAwarenessContext(value: *mut c_void) -> i32;
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -609,7 +849,18 @@ mod os_backend {
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -652,6 +903,43 @@ mod os_backend {
             lpdw_size: *mut u32,
         ) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    static DPI_INIT: Once = Once::new();
+
+    /// Enables Per-Monitor V2 DPI awareness once per process so screen coordinates and GDI capture
+    /// match physical monitor pixels across scaled multi-monitor desktops.
+    pub fn ensure_dpi_awareness() {
+        DPI_INIT.call_once(|| {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (DPI_AWARENESS_CONTEXT)-4
+            let pmv2 = (-4isize) as *mut c_void;
+            // SAFETY: Calling SetProcessDpiAwarenessContext with the documented sentinel is safe;
+            // non-zero indicates success, zero indicates already set or older OS (non-fatal).
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(pmv2);
+            }
+        });
+    }
+
+    fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+        ensure_dpi_awareness();
+        // SAFETY: Read-only Win32 system metrics queries.
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                (vx, vy, vw, vh)
+            } else {
+                (
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                )
+            }
+        }
     }
 
     fn send_inputs(inputs: &[Input]) -> Result<(), PlatformError> {
@@ -704,6 +992,19 @@ mod os_backend {
                 },
             },
         }
+    }
+
+    fn vk_key_input(spec: Win32KeySpec, key_up: bool, tag: u64) -> Input {
+        // SAFETY: MapVirtualKeyW is a pure table lookup with no pointers.
+        let scan = unsafe { MapVirtualKeyW(u32::from(spec.vk), MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = 0u32;
+        if spec.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        key_input(spec.vk, scan, flags, tag)
     }
 
     pub fn active_window_info() -> Result<(WindowIdentity, u64), PlatformError> {
@@ -778,6 +1079,7 @@ mod os_backend {
     }
 
     pub fn active_window_bounds() -> Option<(i32, i32, u32, u32)> {
+        ensure_dpi_awareness();
         // SAFETY: Win32 handle lookup and stack-allocated RECT output.
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -790,7 +1092,14 @@ mod os_backend {
                 right: 0,
                 bottom: 0,
             };
-            if GetWindowRect(hwnd, &mut r) == 0 {
+            // Prefer DWM extended frame bounds (excludes invisible Aero drop-shadow borders).
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut Rect).cast::<c_void>(),
+                size_of::<Rect>() as u32,
+            ) == 0;
+            if !dwm_ok && GetWindowRect(hwnd, &mut r) == 0 {
                 return None;
             }
             let w = r.right.saturating_sub(r.left).max(0) as u32;
@@ -800,6 +1109,7 @@ mod os_backend {
     }
 
     pub fn capture_raw_screenshot() -> Result<ScreenshotBuffer, PlatformError> {
+        ensure_dpi_awareness();
         struct ScreenDcGuard(Hdc);
         impl Drop for ScreenDcGuard {
             fn drop(&mut self) {
@@ -910,77 +1220,153 @@ mod os_backend {
     }
 
     pub fn click(x: i32, y: i32, button: MouseButton, tag: u64) -> Result<(), PlatformError> {
-        // SAFETY: Read-only Win32 metrics lookup.
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let nx = normalize_abs_coord(x, sw);
-        let ny = normalize_abs_coord(y, sh);
+        let (vx, vy, vw, vh) = virtual_screen_rect();
+        let nx = normalize_virtual_desktop_coord(x, vx, vw);
+        let ny = normalize_virtual_desktop_coord(y, vy, vh);
         let (down, up) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         };
         let inputs = [
-            mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, tag),
-            mouse_input(nx, ny, 0, down | MOUSEEVENTF_ABSOLUTE, tag),
-            mouse_input(nx, ny, 0, up | MOUSEEVENTF_ABSOLUTE, tag),
+            mouse_input(
+                nx,
+                ny,
+                0,
+                MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_ABSOLUTE
+                    | MOUSEEVENTF_VIRTUALDESK
+                    | MOUSEEVENTF_MOVE_NOCOALESCE,
+                tag,
+            ),
+            mouse_input(
+                nx,
+                ny,
+                0,
+                down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                tag,
+            ),
+            mouse_input(
+                nx,
+                ny,
+                0,
+                up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                tag,
+            ),
         ];
         send_inputs(&inputs)
     }
 
     pub fn scroll(delta_x: i32, delta_y: i32, tag: u64) -> Result<(), PlatformError> {
         let mut inputs = Vec::with_capacity(2);
-        if delta_y != 0 {
-            let amount = delta_y.saturating_mul(WHEEL_DELTA) as u32;
+        let dy = clamp_scroll_notches(delta_y);
+        let dx = clamp_scroll_notches(delta_x);
+        if dy != 0 {
+            let amount = dy.saturating_mul(WHEEL_DELTA) as u32;
             inputs.push(mouse_input(0, 0, amount, MOUSEEVENTF_WHEEL, tag));
         }
-        if delta_x != 0 {
-            let amount = delta_x.saturating_mul(WHEEL_DELTA) as u32;
+        if dx != 0 {
+            let amount = dx.saturating_mul(WHEEL_DELTA) as u32;
             inputs.push(mouse_input(0, 0, amount, MOUSEEVENTF_HWHEEL, tag));
         }
         send_inputs(&inputs)
     }
 
     pub fn type_text(text: &str, tag: u64) -> Result<(), PlatformError> {
-        let mut inputs = Vec::with_capacity(text.len() * 2);
-        for unit in text.encode_utf16() {
-            inputs.push(key_input(0, unit, KEYEVENTF_UNICODE, tag));
-            inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, tag));
+        let segments = plan_type_text_segments(text, TYPE_TEXT_MAX_UTF16_CHUNK);
+        let return_spec = Win32KeySpec {
+            vk: 0x0D,
+            extended: false,
+        };
+        let total = segments.len();
+        for (idx, seg) in segments.into_iter().enumerate() {
+            match seg {
+                TypeTextSegment::ReturnKey => {
+                    let inputs = [
+                        vk_key_input(return_spec, false, tag),
+                        vk_key_input(return_spec, true, tag),
+                    ];
+                    send_inputs(&inputs)?;
+                }
+                TypeTextSegment::UnicodeChunk(units) => {
+                    let mut inputs = Vec::with_capacity(units.len() * 2);
+                    for unit in units {
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE, tag));
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, tag));
+                    }
+                    send_inputs(&inputs)?;
+                }
+            }
+            if idx + 1 < total {
+                thread::sleep(Duration::from_millis(3));
+            }
         }
-        send_inputs(&inputs)
+        Ok(())
     }
 
     pub fn press_key(key: &str, modifiers: &[String], tag: u64) -> Result<(), PlatformError> {
-        let main_vk = key_name_to_vk(key)
+        let main_spec = key_name_to_vk_spec(key)
             .ok_or_else(|| PlatformError::Io(format!("unsupported key '{key}'")))?;
-        let mut mod_vks = Vec::with_capacity(modifiers.len());
+        let mut mod_specs = Vec::with_capacity(modifiers.len());
         for m in modifiers {
-            let vk = key_name_to_vk(m)
+            let spec = key_name_to_vk_spec(m)
                 .ok_or_else(|| PlatformError::Io(format!("unsupported modifier '{m}'")))?;
-            mod_vks.push(vk);
+            mod_specs.push(spec);
         }
-        let mut inputs = Vec::with_capacity(mod_vks.len() * 2 + 2);
-        for &vk in &mod_vks {
-            inputs.push(key_input(vk, 0, 0, tag));
+        let mut inputs = Vec::with_capacity(mod_specs.len() * 2 + 2);
+        for &spec in &mod_specs {
+            inputs.push(vk_key_input(spec, false, tag));
         }
-        inputs.push(key_input(main_vk, 0, 0, tag));
-        inputs.push(key_input(main_vk, 0, KEYEVENTF_KEYUP, tag));
-        for &vk in mod_vks.iter().rev() {
-            inputs.push(key_input(vk, 0, KEYEVENTF_KEYUP, tag));
+        inputs.push(vk_key_input(main_spec, false, tag));
+        inputs.push(vk_key_input(main_spec, true, tag));
+        for &spec in mod_specs.iter().rev() {
+            inputs.push(vk_key_input(spec, true, tag));
         }
         send_inputs(&inputs)
     }
 
     pub fn release_all_modifiers_and_buttons(tag: u64) -> Result<(), PlatformError> {
-        let inputs = [
-            key_input(0x10, 0, KEYEVENTF_KEYUP, tag), // VK_SHIFT
-            key_input(0x11, 0, KEYEVENTF_KEYUP, tag), // VK_CONTROL
-            key_input(0x12, 0, KEYEVENTF_KEYUP, tag), // VK_MENU (Alt)
-            key_input(0x5B, 0, KEYEVENTF_KEYUP, tag), // VK_LWIN
-            key_input(0x5C, 0, KEYEVENTF_KEYUP, tag), // VK_RWIN
-            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, tag),
-            mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP, tag),
-            mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP, tag),
+        let modifiers = [
+            Win32KeySpec {
+                vk: 0xA0,
+                extended: false,
+            }, // VK_LSHIFT
+            Win32KeySpec {
+                vk: 0xA1,
+                extended: false,
+            }, // VK_RSHIFT
+            Win32KeySpec {
+                vk: 0xA2,
+                extended: false,
+            }, // VK_LCONTROL
+            Win32KeySpec {
+                vk: 0xA3,
+                extended: true,
+            }, // VK_RCONTROL
+            Win32KeySpec {
+                vk: 0xA4,
+                extended: false,
+            }, // VK_LMENU
+            Win32KeySpec {
+                vk: 0xA5,
+                extended: true,
+            }, // VK_RMENU
+            Win32KeySpec {
+                vk: 0x5B,
+                extended: true,
+            }, // VK_LWIN
+            Win32KeySpec {
+                vk: 0x5C,
+                extended: true,
+            }, // VK_RWIN
         ];
+        let mut inputs = Vec::with_capacity(modifiers.len() + 3);
+        for spec in modifiers {
+            inputs.push(vk_key_input(spec, true, tag));
+        }
+        inputs.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP, tag));
+        inputs.push(mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP, tag));
+        inputs.push(mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP, tag));
         send_inputs(&inputs)
     }
 }
@@ -1272,21 +1658,127 @@ mod tests {
     }
 
     #[test]
-    fn normalize_abs_coord_maps_bounds_cleanly() {
+    fn normalize_abs_and_virtual_desktop_coords_map_bounds_cleanly() {
         assert_eq!(normalize_abs_coord(0, 1920), 0);
         assert_eq!(normalize_abs_coord(1919, 1920), 65_535);
         assert_eq!(normalize_abs_coord(-50, 1920), 0);
         assert_eq!(normalize_abs_coord(9999, 1920), 65_535);
         assert_eq!(normalize_abs_coord(10, 0), 0);
+
+        // Dual monitor with left monitor at x = -1920, total width = 3840
+        assert_eq!(normalize_virtual_desktop_coord(-1920, -1920, 3840), 0);
+        assert_eq!(normalize_virtual_desktop_coord(1919, -1920, 3840), 65_535);
+        assert_eq!(normalize_virtual_desktop_coord(0, -1920, 3840), 32_776);
     }
 
     #[test]
-    fn key_name_to_vk_maps_common_keys() {
-        assert_eq!(key_name_to_vk("enter"), Some(0x0D));
-        assert_eq!(key_name_to_vk("Ctrl"), Some(0x11));
+    fn key_name_to_vk_spec_maps_extended_and_cross_platform_modifiers() {
+        assert_eq!(
+            key_name_to_vk_spec("enter"),
+            Some(Win32KeySpec {
+                vk: 0x0D,
+                extended: false
+            })
+        );
+        assert_eq!(
+            key_name_to_vk_spec("Delete"),
+            Some(Win32KeySpec {
+                vk: 0x2E,
+                extended: true
+            })
+        );
+        assert_eq!(
+            key_name_to_vk_spec("Left"),
+            Some(Win32KeySpec {
+                vk: 0x25,
+                extended: true
+            })
+        );
+        // Cross-platform cmd -> VK_LCONTROL; win/super -> VK_LWIN (extended)
+        assert_eq!(
+            key_name_to_vk_spec("cmd"),
+            Some(Win32KeySpec {
+                vk: 0xA2,
+                extended: false
+            })
+        );
+        assert_eq!(
+            key_name_to_vk_spec("Ctrl"),
+            Some(Win32KeySpec {
+                vk: 0xA2,
+                extended: false
+            })
+        );
+        assert_eq!(
+            key_name_to_vk_spec("win"),
+            Some(Win32KeySpec {
+                vk: 0x5B,
+                extended: true
+            })
+        );
         assert_eq!(key_name_to_vk("a"), Some(0x41));
         assert_eq!(key_name_to_vk("F12"), Some(0x7B));
         assert_eq!(key_name_to_vk("not-a-real-key"), None);
+    }
+
+    #[test]
+    fn plan_type_text_segments_normalizes_newlines_and_preserves_surrogate_pairs() {
+        let segs = plan_type_text_segments("hi\r\nthere\rworld\n", 24);
+        assert_eq!(
+            segs,
+            vec![
+                TypeTextSegment::UnicodeChunk("hi".encode_utf16().collect()),
+                TypeTextSegment::ReturnKey,
+                TypeTextSegment::UnicodeChunk("there".encode_utf16().collect()),
+                TypeTextSegment::ReturnKey,
+                TypeTextSegment::UnicodeChunk("world".encode_utf16().collect()),
+                TypeTextSegment::ReturnKey,
+            ]
+        );
+
+        // Boundary test: 'a' (1 unit) + '😀' (2 units, surrogate pair) with chunk limit 2
+        // must split before '😀' rather than splitting the high/low surrogate pair.
+        let emoji_segs = plan_type_text_segments("a😀b", 2);
+        assert_eq!(
+            emoji_segs,
+            vec![
+                TypeTextSegment::UnicodeChunk(vec![u16::from(b'a')]),
+                TypeTextSegment::UnicodeChunk("😀".encode_utf16().collect()),
+                TypeTextSegment::UnicodeChunk(vec![u16::from(b'b')]),
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_clamp_and_uwp_aumid_helpers_work() {
+        assert_eq!(clamp_scroll_notches(100), 20);
+        assert_eq!(clamp_scroll_notches(-999), -20);
+        assert_eq!(clamp_scroll_notches(3), 3);
+
+        assert!(is_uwp_aumid(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
+        assert_eq!(
+            uwp_launch_arg("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            Some("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())
+        );
+        assert_eq!(
+            uwp_launch_arg("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            Some("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())
+        );
+        assert!(!is_uwp_aumid("notepad.exe"));
+        assert!(!is_uwp_aumid("C:\\Windows\\notepad.exe"));
+        // Multi-byte UTF-8 straddling byte index 17 must never panic.
+        assert!(!is_uwp_aumid("ééééééééé"));
+        assert!(!is_uwp_aumid("aaaaaaaaaaaaaaaé"));
+        assert_eq!(uwp_launch_arg("ééééééééé"), None);
+        // Malicious shell:AppsFolder\ suffixes must be rejected.
+        assert!(!is_uwp_aumid(
+            "shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe"
+        ));
+        assert!(!is_uwp_aumid("shell:AppsFolder\\foo_bar!App /select,C:\\a"));
+        assert!(!is_uwp_aumid("shell:AppsFolder\\foo_bar!App!Extra"));
+        assert!(!is_uwp_aumid("shell:AppsFolder\\plain"));
     }
 
     #[test]
