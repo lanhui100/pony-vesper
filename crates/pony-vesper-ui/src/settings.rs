@@ -209,6 +209,7 @@ mod tests {
                 args: vec!["-la".into()],
             }),
             actual_cost_micros: Some(10_000),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -295,6 +296,7 @@ mod tests {
             assistant_reply: "Here is key sk-ant-verysecret1234567890".into(),
             proposed_action: None,
             actual_cost_micros: Some(1_000),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -380,6 +382,7 @@ mod tests {
             assistant_reply: "ok".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -432,6 +435,7 @@ mod tests {
             assistant_reply: "Reply with secret sk-or-leak999888777666".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
         let engine = Arc::new(AgentEngine::new(
             gate,
@@ -587,5 +591,319 @@ mod tests {
         let mut local_http = base;
         local_http.endpoint_url = "http://127.0.0.1:11434/v1/chat/completions".into();
         assert!(SettingsViewModel::from_masked(local_http, 0).is_ok());
+    }
+
+    #[test]
+    fn phase2_status_pill_onboarding_ink_overlay_and_platform_event_polling() {
+        use crate::hud::{DockPosition, HudPanelMode, OnboardingStep};
+        use pony_vesper_platform::{GlobalHotkeyEvent, MockInkOverlay, TrayMenuAction};
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("phase2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform.clone(),
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let tray = Arc::new(MockTrayAdapter::new(true));
+        let ink = Arc::new(MockInkOverlay::default());
+        let mut ui = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            tray.clone(),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_ink_overlay(ink.clone());
+
+        // Default collapsed pill -> expand -> dock cycle
+        let vm = ui.refresh(1_000).unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::CollapsedPill);
+        assert_eq!(vm.dock_position, DockPosition::TopCenter);
+
+        let vm = ui
+            .handle_command(HudCommand::ToggleExpand, 1_001)
+            .unwrap_or_else(|e| panic!("expand: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::ExpandedDrawer);
+
+        let vm = ui
+            .handle_command(HudCommand::CycleDockPosition, 1_002)
+            .unwrap_or_else(|e| panic!("dock: {e}"));
+        assert_eq!(vm.dock_position, DockPosition::TopRight);
+
+        // 3-step onboarding + keyless $0 Try Demo -> populates InkOverlay
+        let vm = ui
+            .handle_command(HudCommand::OpenOnboarding, 1_003)
+            .unwrap_or_else(|e| panic!("onboard: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::Onboarding);
+        assert_eq!(vm.onboarding_step, OnboardingStep::Welcome);
+        let vm = ui
+            .handle_command(HudCommand::NextOnboardingStep, 1_004)
+            .unwrap_or_else(|e| panic!("next1: {e}"));
+        assert_eq!(vm.onboarding_step, OnboardingStep::ProviderSetup);
+        let vm = ui
+            .handle_command(HudCommand::NextOnboardingStep, 1_005)
+            .unwrap_or_else(|e| panic!("next2: {e}"));
+        assert_eq!(vm.onboarding_step, OnboardingStep::TryDemo);
+        let vm = ui
+            .handle_command(HudCommand::RunDemoTask, 1_006)
+            .unwrap_or_else(|e| panic!("demo: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::ExpandedDrawer);
+        assert_eq!(ink.current_shapes().len(), 1);
+
+        // Global hotkey EmergencyAbort clears InkOverlay; ToggleHud hides HUD; Tray Quit signals quit
+        platform.push_hotkey(GlobalHotkeyEvent::EmergencyAbort);
+        platform.push_hotkey(GlobalHotkeyEvent::ToggleHud);
+        tray.push_menu_action(TrayMenuAction::OpenSettings);
+        tray.push_menu_action(TrayMenuAction::Quit);
+
+        let quit = ui.poll_platform_events(1_007);
+        assert_eq!(quit, Some(TrayMenuAction::Quit));
+        assert!(ink.current_shapes().is_empty());
+        let vm = ui
+            .refresh(1_008)
+            .unwrap_or_else(|e| panic!("refresh2: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::Settings);
+        assert!(vm.hud_visible);
+    }
+
+    #[test]
+    fn phase2_audit_regressions_epoch_redaction_demo_and_apply_settings() {
+        use crate::HudPanelMode;
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("p2-audit", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse::default()));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new(String::new()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let ink = Arc::new(pony_vesper_platform::MockInkOverlay::default());
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_ink_overlay(ink);
+
+        // 1) RunDemoTask exposes active_annotations so Clear Ink works, and ClearAnnotations clears it.
+        let vm_demo = ctrl
+            .handle_command(HudCommand::RunDemoTask, 2_009)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm_demo.active_annotations.len(), 1);
+        let vm_cleared = ctrl
+            .handle_command(HudCommand::ClearAnnotations, 2_010)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_cleared.active_annotations.is_empty());
+
+        // 2) Stale worker progress after GlobalInterrupt is dropped by run_epoch.
+        let epoch = ctrl.begin_run_epoch();
+        let _ = ctrl
+            .handle_command(HudCommand::GlobalInterrupt, 2_011)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        ctrl.apply_multistep_progress_for_epoch(
+            epoch,
+            &pony_vesper_core::AgentProgressEvent::StepStarted {
+                step: 1,
+                max_steps: 4,
+                window_title: "Inbox Bearer sk-secret1234567890".into(),
+            },
+        );
+        assert_eq!(
+            ctrl.refresh(2_012)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .step_status,
+            "Stopped"
+        );
+
+        // 3) Active epoch progress redacts secrets in window_title and auto-expands on NeedsConfirmation.
+        let _ = ctrl.handle_command(HudCommand::SubmitText("scroll down".into()), 2_014);
+        let active_epoch = ctrl.begin_run_epoch();
+        ctrl.apply_multistep_progress_for_epoch(
+            active_epoch,
+            &pony_vesper_core::AgentProgressEvent::StepStarted {
+                step: 1,
+                max_steps: 3,
+                window_title: "Mail api_key=sk-live-secret99999".into(),
+            },
+        );
+        let vm_redacted = ctrl.refresh(2_015).unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(!vm_redacted.step_status.contains("sk-live-secret99999"));
+
+        let _ = ctrl
+            .handle_command(HudCommand::FinishOnboarding, 2_016)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(
+            ctrl.refresh(2_016)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .panel_mode,
+            HudPanelMode::CollapsedPill
+        );
+        let tok = pony_vesper_safety::ConfirmationToken {
+            token_id: "tok-99".into(),
+            summary: "Confirm action".into(),
+            expires_at_secs: 2_046,
+        };
+        ctrl.apply_multistep_progress_for_epoch(
+            active_epoch,
+            &pony_vesper_core::AgentProgressEvent::NeedsConfirmation(tok),
+        );
+        assert_eq!(
+            ctrl.refresh(2_017)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .panel_mode,
+            HudPanelMode::ExpandedDrawer
+        );
+
+        // 4) ApplySettings restores panel_mode out of Settings to ExpandedDrawer.
+        let _ = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_018)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        let sv = ctrl.settings_view().clone();
+        let draft = SettingsDraft {
+            endpoint_url: sv.endpoint_url,
+            model: sv.model,
+            zero_data_retention: sv.zero_data_retention,
+            daily_budget_micros: sv.daily_budget_micros,
+            wake_word: sv.wake_word,
+            sleep_timeout_secs: sv.sleep_timeout_secs,
+        };
+        let vm_saved = ctrl
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft,
+                    new_api_key: None,
+                },
+                2_019,
+            )
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm_saved.panel_mode, HudPanelMode::ExpandedDrawer);
+        assert!(!vm_saved.settings_open);
+    }
+
+    #[test]
+    fn phase3_waveform_heard_line_tiling_shortcuts_and_watch_eye_lifecycle() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("phase3-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 3_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-test".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 512,
+            },
+            llm,
+        ));
+        let loaded = engine
+            .load_shortcuts_markdown("- \"morning\" => key Ctrl+T\n")
+            .unwrap_or_else(|e| panic!("load shortcuts: {e}"));
+        assert_eq!(loaded, 1);
+
+        let overlay = Arc::new(MockOverlayWindow::new(true));
+        let tray = Arc::new(MockTrayAdapter::new(true));
+        let tts = Arc::new(MockTts::default());
+        let voice = VoiceController::new(VoiceConfig::default());
+        let mut ctrl = UiController::new(engine.clone(), voice, tts, overlay, tray)
+            .unwrap_or_else(|e| panic!("ui init: {e}"));
+
+        // 1) RMS waveform clamping + HeardLine secret redaction
+        ctrl.set_mic_rms_level(0.72);
+        let _ = ctrl.on_voice_partial("vesper check Bearer sk-secret-token-9999", 3_001);
+        let vm = ctrl.refresh(3_001).unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm.mic_rms_percent, 72);
+        assert!(!vm.heard_line_redacted.contains("sk-secret-token-9999"));
+        assert!(!vm.heard_line_redacted.is_empty());
+
+        // 2) WatchEye activation & cancellation through HUD command
+        engine.start_watch(
+            "Wait for build",
+            pony_vesper_core::WatchCondition::TitleContains("Build Succeeded".into()),
+            3_002,
+            120,
+        );
+        let vm_watching = ctrl.refresh(3_003).unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_watching.is_watching);
+
+        let vm_cancelled = ctrl
+            .handle_command(HudCommand::CancelWatch, 3_004)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(!vm_cancelled.is_watching);
+        assert!(ctrl.take_pending_watch_tts().is_none());
+
+        // 3) ToggleMute clears HeardLine and resets mic_rms_percent, and muted partials are ignored.
+        let vm_muted = ctrl
+            .handle_command(HudCommand::ToggleMute, 3_005)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_muted.voice_muted);
+        assert_eq!(vm_muted.mic_rms_percent, 0);
+        assert!(vm_muted.heard_line_redacted.is_empty());
+        let vm_after_muted_partial = ctrl
+            .on_voice_partial("ambient speech while muted", 3_006)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_after_muted_partial.heard_line_redacted.is_empty());
+
+        // 4) apply_watch_outcome sets step_status & pending_watch_tts cleanly.
+        ctrl.apply_watch_outcome(pony_vesper_core::WatchPollOutcome::Triggered {
+            notification_redacted: "Watch complete: build done".into(),
+        });
+        assert_eq!(
+            ctrl.take_pending_watch_tts().as_deref(),
+            Some("Watch complete: build done")
+        );
     }
 }

@@ -592,4 +592,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn privacy_shield_blocks_sensitive_banking_and_password_domains_fail_closed() {
+        let mut shield = PrivacyShield::default();
+        assert!(shield.check_domain_allowed(None).is_ok());
+        assert!(shield.check_domain_allowed(Some("example.com")).is_ok());
+        assert!(shield.check_domain_allowed(Some("notpaypal.com")).is_ok());
+        assert!(shield.check_domain_allowed(Some("paypal.com")).is_err());
+        assert!(shield
+            .check_domain_allowed(Some("checkout.stripe.com"))
+            .is_err());
+        assert!(shield
+            .check_domain_allowed(Some("vault.bitwarden.com"))
+            .is_err());
+        assert!(shield.check_domain_allowed(Some("my.icbc.com.cn")).is_err());
+        shield.exclude_domain("internal-hr.corp.local");
+        assert!(shield
+            .check_domain_allowed(Some("payroll.internal-hr.corp.local"))
+            .is_err());
+    }
 }

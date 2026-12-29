@@ -1,6 +1,7 @@
 //! Deterministic headless MockPlatformDriver, MockOverlayWindow, and MockTrayAdapter
 //! with per-process random synthetic_event_tag, RAII CaptureHideGuard, and full TOCTOU checks.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -11,8 +12,9 @@ use pony_vesper_safety::{
 };
 
 use crate::driver::{
-    CaptureHideGuard, ExecutionReceipt, ObservedInputEvent, OverlayWindowExt, PlatformDriver,
-    PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,
+    CaptureHideGuard, ExecutionReceipt, InkCommand, InkOverlayExt, ObservedInputEvent,
+    OverlayWindowExt, PlatformDriver, PlatformError, TrayAdapter, TrayMenuAction, TrayStatus,
+    UiNode, UiTreeSnapshot,
 };
 
 pub struct MockOverlayWindow {
@@ -75,6 +77,7 @@ impl OverlayWindowExt for MockOverlayWindow {
 pub struct MockTrayAdapter {
     status: Mutex<TrayStatus>,
     available: bool,
+    menu_actions: Mutex<VecDeque<TrayMenuAction>>,
 }
 
 impl MockTrayAdapter {
@@ -82,6 +85,13 @@ impl MockTrayAdapter {
         Self {
             status: Mutex::new(TrayStatus::Idle),
             available,
+            menu_actions: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn push_menu_action(&self, action: TrayMenuAction) {
+        if let Ok(mut q) = self.menu_actions.lock() {
+            q.push_back(action);
         }
     }
 
@@ -101,6 +111,44 @@ impl TrayAdapter for MockTrayAdapter {
     fn is_available(&self) -> bool {
         self.available
     }
+
+    fn poll_menu_action(&self) -> Option<TrayMenuAction> {
+        self.menu_actions
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockInkOverlay {
+    pub shapes: Mutex<Vec<InkCommand>>,
+}
+
+impl MockInkOverlay {
+    pub fn current_shapes(&self) -> Vec<InkCommand> {
+        self.shapes.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl InkOverlayExt for MockInkOverlay {
+    fn set_shapes(&self, shapes: &[InkCommand]) -> Result<(), PlatformError> {
+        if let Ok(mut g) = self.shapes.lock() {
+            *g = shapes.to_vec();
+        }
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), PlatformError> {
+        if let Ok(mut g) = self.shapes.lock() {
+            g.clear();
+        }
+        Ok(())
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 pub struct MockPlatformDriver {
@@ -114,6 +162,7 @@ pub struct MockPlatformDriver {
     exec_mutex: Mutex<()>,
     generation: AtomicU64,
     release_calls: AtomicUsize,
+    hotkeys: Mutex<VecDeque<crate::win32_hooks::GlobalHotkeyEvent>>,
 }
 
 impl Default for MockPlatformDriver {
@@ -181,6 +230,13 @@ impl MockPlatformDriver {
             exec_mutex: Mutex::new(()),
             generation: AtomicU64::new(1),
             release_calls: AtomicUsize::new(0),
+            hotkeys: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn push_hotkey(&self, ev: crate::win32_hooks::GlobalHotkeyEvent) {
+        if let Ok(mut q) = self.hotkeys.lock() {
+            q.push_back(ev);
         }
     }
 
@@ -385,6 +441,10 @@ impl PlatformDriver for MockPlatformDriver {
 
     fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
+        self.hotkeys.lock().ok().and_then(|mut q| q.pop_front())
     }
 
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {

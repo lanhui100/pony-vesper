@@ -7,32 +7,54 @@ pub(crate) mod json;
 pub(crate) mod llm;
 pub(crate) mod router;
 pub(crate) mod secrets;
+pub(crate) mod shortcuts;
 pub(crate) mod state_machine;
 pub(crate) mod update;
+pub(crate) mod vision;
+pub(crate) mod watch;
 
-pub use agent::{AgentEngine, CoreError, ExecutionOutcome, HudSnapshot};
+pub use agent::{
+    AgentEngine, AgentProgressEvent, CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
+    DEFAULT_MAX_MULTISTEP_TURNS, MAX_MULTISTEP_TURNS,
+};
 pub use cost::{CostError, CostGuard, CostReservation, CostSnapshot};
 pub use http_transport::{
-    encode_wire_request, parse_assistant_reply_text, validate_http_response, HttpLlmTransport,
-    HttpTransportConfig, RawHttpExecutor, WireHttpRequest, WireHttpResponse,
+    encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
+    post_json_with_transient_retry, validate_http_response, HttpLlmTransport, HttpTransportConfig,
+    RawHttpExecutor, WireHttpRequest, WireHttpResponse,
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
 pub use llm::{
-    build_plan_request, is_zdr_verified_endpoint, truncate_utf8_safe, LlmError, LlmPlanRequest,
-    LlmPlanResponse, LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig,
-    ZdrRoutingPolicy,
+    build_multimodal_plan_request, build_plan_request, is_zdr_verified_endpoint,
+    truncate_utf8_safe, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse,
+    LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig, StepHistoryEntry,
+    ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
 };
 pub use router::{
     FastPathCommand, FastPathPreview, FastPathRouter, UndoEntry, UndoError, UndoStack,
     MAX_UNDO_ENTRIES,
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
+pub use shortcuts::{
+    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, VoiceShortcut,
+    MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
+};
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 pub use update::{
     check_for_update, compare_versions, current_update_platform, parse_manifest, parse_version,
     verify_artifact_sha256, UpdateAsset, UpdateError, UpdateHttp, UpdateManifest, UpdateReceipt,
     MAX_MANIFEST_BYTES, PLATFORM_WINDOWS_X86_64, UPDATE_ENDPOINTS, UPDATE_ENDPOINT_GITHUB,
     UPDATE_ENDPOINT_MIRROR,
+};
+pub use vision::{
+    base64_encode, compute_frame_dhash, crop_closeup_rgba, dhash_distance, downscale_to_rgb24,
+    encode_png_rgb24, encode_screenshot_for_llm, screen_changed, EncodedVisionFrame,
+    ResolutionMode, VisionError, DEFAULT_SCREEN_CHANGE_THRESHOLD, DETAIL_MAX_EDGE,
+    MAX_ENCODED_PNG_BYTES, ROUTINE_MAX_EDGE,
+};
+pub use watch::{
+    WatchCondition, WatchEye, WatchPollOutcome, DEFAULT_WATCH_TTL_SECS,
+    MIN_WATCH_POLL_INTERVAL_SECS,
 };
 
 #[cfg(test)]
@@ -184,6 +206,7 @@ mod tests {
             proposed_action: None,
             assistant_reply: "should never run".into(),
             actual_cost_micros: Some(100),
+            ..Default::default()
         }));
 
         let engine = AgentEngine::new(gate, privacy, driver, cost.clone(), cfg, transport);
@@ -294,6 +317,7 @@ mod tests {
             }),
             assistant_reply: "Ready to click".into(),
             actual_cost_micros: Some(50),
+            ..Default::default()
         }));
 
         let engine = AgentEngine::new(gate, privacy, driver.clone(), cost, cfg, transport);
@@ -346,6 +370,7 @@ mod tests {
                         }),
                         assistant_reply: "recovered".into(),
                         actual_cost_micros: Some(10),
+                        ..Default::default()
                     })
                 }
             }
@@ -400,5 +425,140 @@ mod tests {
             }
             other => panic!("expected ZdrEndpointRejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multistep_orchestrator_runs_loop_supports_steering_and_early_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TwoStepTransport {
+            calls: AtomicUsize,
+            saw_steering: std::sync::Mutex<bool>,
+        }
+        impl LlmTransport for TwoStepTransport {
+            fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if req.user_goal.contains("use dark mode") {
+                    *self.saw_steering.lock().unwrap() = true;
+                }
+                if n == 0 {
+                    Ok(LlmPlanResponse {
+                        proposed_action: Some(Action::Scroll {
+                            delta_x: 0,
+                            delta_y: -3,
+                        }),
+                        proposed_actions: vec![Action::Scroll {
+                            delta_x: 0,
+                            delta_y: -3,
+                        }],
+                        annotations: vec![GuideAnnotation {
+                            kind: AnnotationKind::HighlightBox,
+                            x: 100,
+                            y: 200,
+                            width: 80,
+                            height: 40,
+                            label: "Next".into(),
+                            color_hex: 0x3b82f6,
+                        }],
+                        done: false,
+                        assistant_reply: "Scrolling down first".into(),
+                        actual_cost_micros: Some(1_000),
+                    })
+                } else {
+                    Ok(LlmPlanResponse {
+                        proposed_action: None,
+                        proposed_actions: Vec::new(),
+                        annotations: Vec::new(),
+                        done: true,
+                        assistant_reply: "All done".into(),
+                        actual_cost_micros: Some(1_000),
+                    })
+                }
+            }
+        }
+
+        let transport = Arc::new(TwoStepTransport {
+            calls: AtomicUsize::new(0),
+            saw_steering: std::sync::Mutex::new(false),
+        });
+        let driver = Arc::new(MockPlatformDriver::new());
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s1", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver,
+            Arc::new(CostGuard::new(100_000, 1_000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport.clone(),
+        );
+
+        // Read-only Early Start preview on allowlisted partial voice prefix (never executes side effects)
+        let preview = engine.prepare_early_start_partial("open notepad and write hello");
+        assert_eq!(preview.as_deref(), Some("notepad"));
+        // Duplicate partial must not re-emit
+        let dup = engine.prepare_early_start_partial("open notepad and write hello world");
+        assert_eq!(dup, None);
+        // Non-allowlisted shell must be rejected
+        assert_eq!(
+            engine.prepare_early_start_partial("open powershell and run whoami"),
+            None
+        );
+        assert!(engine.is_urgent_stop_command("stop"));
+
+        // Multi-step goal with mid-task steering injected on step 1
+        let mut events = Vec::new();
+        let snap = engine
+            .run_multistep_goal(
+                "scroll and inspect",
+                TriggerSource::TextUi,
+                1_002,
+                4,
+                5_000,
+                |ev| {
+                    if matches!(ev, AgentProgressEvent::ActionExecuted { step: 1, .. }) {
+                        engine.steer_active_goal("use dark mode");
+                    }
+                    events.push(ev);
+                },
+            )
+            .unwrap();
+
+        assert_eq!(snap.last_reply, "All done");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        assert!(*transport.saw_steering.lock().unwrap());
+        assert_eq!(engine.active_annotations().len(), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentProgressEvent::Completed {
+                steps_executed: 1,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn phase1_audit_regressions_domain_pause_kill_and_unfenced_json() {
+        let shield = PrivacyShield::default();
+        // Port, scheme, userinfo, and auth-label normalization
+        assert!(shield.is_sensitive_domain("https://user@PayPal.com:443/checkout?a=1"));
+        assert!(shield.is_sensitive_domain("login.example.com."));
+        assert!(shield
+            .check_browser_domain_allowed(r"C:\Program Files\Google\Chrome\chrome.exe", None)
+            .is_err());
+        assert!(shield
+            .check_browser_domain_allowed(
+                r"C:\Program Files\Google\Chrome\chrome.exe",
+                Some("docs.rs")
+            )
+            .is_ok());
+
+        // Unfenced prose around JSON still parses actions & annotations
+        let resp = parse_structured_plan_response(
+            "Sure! Here is the plan: {\"reply\":\"Click button\",\"done\":false,\"actions\":[{\"type\":\"scroll\",\"dx\":0,\"dy\":-3}]} Thanks!",
+            None,
+            &shield,
+        );
+        assert_eq!(resp.assistant_reply, "Click button");
+        assert!(!resp.done);
+        assert_eq!(resp.proposed_actions.len(), 1);
     }
 }

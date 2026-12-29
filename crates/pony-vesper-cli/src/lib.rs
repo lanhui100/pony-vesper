@@ -226,16 +226,26 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
             assistant_reply: "Ready (offline mock transport)".into(),
             proposed_action: None,
             actual_cost_micros: Some(0),
+            ..Default::default()
         }));
 
-    Ok(Arc::new(AgentEngine::new_with_shared_config(
+    let engine = Arc::new(AgentEngine::new_with_shared_config(
         gate,
         privacy,
         platform,
         cost,
         shared_provider,
         llm,
-    )))
+    ));
+    if let Some(cfg_path) = config.config_path.as_ref() {
+        if let Some(parent) = cfg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let shortcuts_path = parent.join("shortcuts.md");
+                load_optional_shortcuts_file(&shortcuts_path, &engine, &config.diagnostics);
+            }
+        }
+    }
+    Ok(engine)
 }
 
 /// Runs the strictly headless MCP JSON-RPC 2.0 server over caller-provided I/O streams
@@ -270,6 +280,135 @@ pub fn run_mcp<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Safely loads an optional user `shortcuts.md` file using no-follow open flags,
+/// post-open `fstat` regular-file verification (no TOCTOU), and a 64 KiB read cap.
+fn load_optional_shortcuts_file(
+    path: &std::path::Path,
+    engine: &AgentEngine,
+    diagnostics: &Arc<dyn DiagnosticsSink>,
+) {
+    use std::io::Read;
+    const MAX_SHORTCUTS_BYTES: u64 = 64 * 1024;
+    let Ok(pre_meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: must be a regular non-symlink file",
+        );
+        return;
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let Ok(file) = opts.open(path) else {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: failed to open regular file safely",
+        );
+        return;
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return;
+    };
+    if fd_meta.file_type().is_symlink() || !fd_meta.file_type().is_file() {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: opened descriptor is not a regular file",
+        );
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-cli",
+                "ignoring shortcuts.md: file changed during open",
+            );
+            return;
+        }
+    }
+
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_SHORTCUTS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: failed to read file",
+        );
+        return;
+    }
+    if buf.len() as u64 > MAX_SHORTCUTS_BYTES {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: exceeds 64 KiB safety limit",
+        );
+        return;
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => {
+            if let Ok(count) = engine.load_shortcuts_markdown(&text) {
+                if count > 0 {
+                    diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-cli",
+                        &format!("loaded {count} user shortcuts from shortcuts.md"),
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-cli",
+                "ignoring shortcuts.md: file is not valid UTF-8",
+            );
+        }
+    }
+}
+
 /// Builds a headless-testable `UiController` from explicit `AppConfig`.
 ///
 /// Note: hosts expecting out-of-band confirmation cards in HUD mode should set
@@ -300,7 +439,15 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     #[cfg(not(all(feature = "os-native", target_os = "windows")))]
     let tray: Arc<dyn pony_vesper_platform::TrayAdapter> = Arc::new(MockTrayAdapter::new(true));
 
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let ink_overlay: Arc<dyn pony_vesper_platform::InkOverlayExt> =
+        Arc::new(pony_vesper_platform::Win32InkOverlay::new());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let ink_overlay: Arc<dyn pony_vesper_platform::InkOverlayExt> =
+        Arc::new(pony_vesper_platform::NoopInkOverlay);
+
     let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
+        .with_ink_overlay(ink_overlay)
         .with_diagnostics(config.diagnostics.clone());
     if let Some(save_path) = config.config_path.clone() {
         let diag = config.diagnostics.clone();
@@ -329,7 +476,8 @@ fn spawn_voice_capture_worker(
 ) {
     use pony_vesper_platform::{NativeAudioInput, CAPTURE_FRAME_SAMPLES};
     use pony_vesper_voice::{
-        TinyAsrEngine, VadConfig, VoiceCaptureAccumulator, VoiceCaptureEvent, VoiceState,
+        compute_pcm16_rms_normalized, TinyAsrEngine, VadConfig, VoiceCaptureAccumulator,
+        VoiceCaptureEvent, VoiceState,
     };
 
     let _ = std::thread::Builder::new()
@@ -406,10 +554,22 @@ fn spawn_voice_capture_worker(
             );
             let mut frame = vec![0i16; CAPTURE_FRAME_SAMPLES];
 
+            let worker_busy = controller
+                .lock()
+                .map(|c| c.worker_busy_arc())
+                .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let mut rms_frame_tick: u8 = 0;
+            let mut last_rms_pct: u8 = 0;
             while !shutdown.is_cancelled() {
                 let is_muted = controller
                     .lock()
-                    .map(|c| c.voice_state() == VoiceState::Muted)
+                    .map(|mut c| {
+                        let muted = c.voice_state() == VoiceState::Muted;
+                        if muted {
+                            c.set_mic_rms_level(0.0);
+                        }
+                        muted
+                    })
                     .unwrap_or(true);
                 if is_muted {
                     acc.reset();
@@ -431,16 +591,118 @@ fn spawn_voice_capture_worker(
                     }
                 };
 
+                rms_frame_tick = rms_frame_tick.wrapping_add(1);
+                if rms_frame_tick % 4 == 0 {
+                    let rms = compute_pcm16_rms_normalized(&frame[..n]);
+                    let pct = (rms.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if pct != last_rms_pct {
+                        last_rms_pct = pct;
+                        if let Ok(mut ctrl) = controller.lock() {
+                            ctrl.set_mic_rms_level(rms);
+                        }
+                    }
+                }
+
                 match acc.push_frame(&frame[..n], &asr) {
                     Ok(Some(VoiceCaptureEvent::Partial(text))) => {
-                        if let Ok(mut ctrl) = controller.lock() {
+                        let engine_opt = controller.lock().ok().map(|mut ctrl| {
                             let _ = ctrl.on_voice_partial(&text, now_utc_secs());
+                            ctrl.engine_arc()
+                        });
+                        if let Some(engine) = engine_opt {
+                            if !worker_busy.load(std::sync::atomic::Ordering::Acquire) {
+                                // Strictly read-only speculative preview (never executes side effects).
+                                let _ = engine.prepare_early_start_partial(&text);
+                            }
                         }
                     }
                     Ok(Some(VoiceCaptureEvent::Final(text))) => {
-                        if let Ok(mut ctrl) = controller.lock() {
-                            if let Err(err) = ctrl.on_voice_final(&text, now_utc_secs()) {
-                                ctrl.report_error("pony-vesper-voice", &err.to_string());
+                        let now = now_utc_secs();
+                        let prepared = controller.lock().ok().and_then(|mut ctrl| {
+                            let engine = ctrl.engine_arc();
+                            let tts = ctrl.tts_arc();
+                            ctrl.prepare_voice_final(&text, now)
+                                .map(|(cmd, src)| (engine, tts, cmd, src))
+                        });
+                        if let Some((engine, tts, cmd, src)) = prepared {
+                            // Urgent "stop"/"cancel" must ALWAYS trigger kill-switch immediately,
+                            // never be swallowed into `steering_queue` while a goal is running.
+                            if engine.is_urgent_stop_command(&cmd) {
+                                if let Ok(mut c) = controller.lock() {
+                                    let _ = c.handle_command(
+                                        pony_vesper_ui::HudCommand::GlobalInterrupt,
+                                        now_utc_secs(),
+                                    );
+                                } else {
+                                    engine.global_kill_switch();
+                                }
+                            } else if engine.is_running_goal()
+                                || worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                engine.steer_active_goal(&cmd);
+                            } else {
+                                struct BusyGuard(Arc<std::sync::atomic::AtomicBool>);
+                                impl Drop for BusyGuard {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                let guard = BusyGuard(Arc::clone(&worker_busy));
+                                let ctrl_bg = Arc::clone(&controller);
+                                let run_epoch =
+                                    ctrl_bg.lock().map(|c| c.begin_run_epoch()).unwrap_or(0);
+                                let diag_bg = Arc::clone(&diagnostics);
+                                let spawn_res = std::thread::Builder::new()
+                                    .name("vesper-voice-agent".into())
+                                    .spawn(move || {
+                                        let ctrl_prog = Arc::clone(&ctrl_bg);
+                                        let res = engine.run_multistep_goal(
+                                            &cmd,
+                                            src,
+                                            now,
+                                            pony_vesper_core::DEFAULT_MAX_MULTISTEP_TURNS,
+                                            50_000,
+                                            move |ev| {
+                                                if let Ok(mut c) = ctrl_prog.lock() {
+                                                    c.apply_multistep_progress_for_epoch(
+                                                        run_epoch, &ev,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        let speak_opt = ctrl_bg.lock().ok().and_then(|mut c| {
+                                            c.finish_multistep_result_for_epoch(
+                                                run_epoch,
+                                                res,
+                                                true,
+                                                now_utc_secs(),
+                                            )
+                                        });
+                                        // Release busy guard BEFORE blocking TTS playback so new commands aren't misrouted.
+                                        drop(guard);
+                                        let still_current = ctrl_bg
+                                            .lock()
+                                            .map(|c| c.is_run_epoch_current(run_epoch))
+                                            .unwrap_or(false);
+                                        if still_current {
+                                            if let Some(reply) = speak_opt {
+                                                if let Err(err) = tts.speak(&reply) {
+                                                    diag_bg.emit(
+                                                        DiagLevel::Warn,
+                                                        "pony-vesper-ui",
+                                                        &format!("TTS speak failed: {err}"),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+                                if let Err(err) = spawn_res {
+                                    diagnostics.emit(
+                                        DiagLevel::Warn,
+                                        "pony-vesper-voice",
+                                        &format!("failed to spawn voice agent worker: {err}"),
+                                    );
+                                }
                             }
                         }
                     }

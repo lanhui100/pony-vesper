@@ -17,7 +17,9 @@ pub(crate) mod pipeline;
 pub(crate) mod tinyasr_engine;
 pub(crate) mod vad;
 
-pub use capture::{encode_pcm16_wav, VoiceCaptureAccumulator, VoiceCaptureEvent};
+pub use capture::{
+    compute_pcm16_rms_normalized, encode_pcm16_wav, VoiceCaptureAccumulator, VoiceCaptureEvent,
+};
 pub use native_tts::{
     sanitize_for_speech, NativeTtsEngine, TTS_ENV_ALLOWLIST, WINDOWS_SAPI_WORKER_SCRIPT,
 };

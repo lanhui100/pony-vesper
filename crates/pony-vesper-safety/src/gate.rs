@@ -324,10 +324,18 @@ impl SafetyGate {
             return RiskLevel::ReadOnly;
         }
 
-        // 3. External MCP cannot spawn arbitrary applications without HighRisk confirmation
-        //    (blocks OpenApp -> TypeText -> Enter chaining bypass of RunCommand).
-        if source == TriggerSource::McpExternal && matches!(action, Action::OpenApp { .. }) {
-            return RiskLevel::HighRisk;
+        // 3. Escalate OpenApp to HighRisk for external MCP, URL launches, paths, or flag-like args
+        //    (blocks OpenApp -> arbitrary URI/path/command bypass without OOB confirmation).
+        if let Action::OpenApp { app_id } = action {
+            let trimmed = app_id.trim();
+            if source == TriggerSource::McpExternal
+                || trimmed.contains("://")
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.starts_with('-')
+            {
+                return RiskLevel::HighRisk;
+            }
         }
 
         // 4. Contextual escalation to HighRisk (prevents low-risk composition bypass)

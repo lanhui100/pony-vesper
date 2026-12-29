@@ -11,13 +11,15 @@
 use std::fmt;
 use std::sync::Arc;
 
-use pony_vesper_safety::{PrivacyShield, Redacted};
+use pony_vesper_safety::{Action, MouseButton, PrivacyShield, Redacted};
 
 use crate::json::{parse_json, JsonValue};
 use crate::llm::{
-    is_zdr_verified_endpoint, strip_url_query_and_fragment, LlmError, LlmPlanRequest,
-    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig,
+    is_zdr_verified_endpoint, strip_url_query_and_fragment, AnnotationKind, GuideAnnotation,
+    LlmError, LlmPlanRequest, LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig,
+    MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS,
 };
+use crate::vision::EncodedVisionFrame;
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -126,6 +128,29 @@ pub fn encode_wire_request(
         "Content-Type".into(),
         Redacted::new("application/json".into()),
     )];
+    let openai_user_content = match &req.vision_frame {
+        Some(frame) => {
+            let data_url = format!("data:{};base64,{}", frame.mime_type, frame.base64_data);
+            format!(
+                r#"[{{"type":"text","text":{txt}}},{{"type":"image_url","image_url":{{"url":{url}}}}}]"#,
+                txt = json_str(&user_content),
+                url = json_str(&data_url),
+            )
+        }
+        None => json_str(&user_content),
+    };
+    let anthropic_user_content = match &req.vision_frame {
+        Some(frame) => {
+            format!(
+                r#"[{{"type":"image","source":{{"type":"base64","media_type":{mt},"data":{b64}}}}},{{"type":"text","text":{txt}}}]"#,
+                mt = json_str(frame.mime_type),
+                b64 = json_str(&frame.base64_data),
+                txt = json_str(&user_content),
+            )
+        }
+        None => json_str(&user_content),
+    };
+
     let body_json = match provider.kind {
         LlmProviderKind::Anthropic => {
             headers.push(("x-api-key".into(), provider.api_key.clone()));
@@ -143,7 +168,7 @@ pub fn encode_wire_request(
                 model = json_str(&req.model),
                 max_tokens = req.max_tokens,
                 sys = json_str(&req.system_prompt),
-                user = json_str(&user_content),
+                user = anthropic_user_content,
             )
         }
         LlmProviderKind::OpenRouter => {
@@ -162,7 +187,7 @@ pub fn encode_wire_request(
                 model = json_str(&req.model),
                 max_tokens = req.max_tokens,
                 sys = json_str(&req.system_prompt),
-                user = json_str(&user_content),
+                user = openai_user_content,
             )
         }
         LlmProviderKind::OpenAi | LlmProviderKind::CustomOpenAiCompatible => {
@@ -176,7 +201,7 @@ pub fn encode_wire_request(
                 model = json_str(&req.model),
                 max_tokens = req.max_tokens,
                 sys = json_str(&req.system_prompt),
-                user = json_str(&user_content),
+                user = openai_user_content,
             )
         }
     };
@@ -290,23 +315,342 @@ impl<E: RawHttpExecutor> HttpLlmTransport<E> {
     }
 }
 
+/// Executes `post_json` with bounded retry on transient upstream overload (`429`, `502`, `503`, `504`).
+/// Never retries redirects, 4xx client/auth errors, or ZDR rejections.
+pub fn post_json_with_transient_retry<E: RawHttpExecutor>(
+    executor: &E,
+    wire: &WireHttpRequest,
+    cfg: &HttpTransportConfig,
+    privacy: &PrivacyShield,
+    max_retries: usize,
+) -> Result<WireHttpResponse, LlmError> {
+    let mut attempt = 0usize;
+    loop {
+        match executor.post_json(wire, cfg) {
+            Ok(resp) => {
+                // Fail-closed immediately on any redirect or Location header before retrying.
+                if (300..=399).contains(&resp.status) || resp.location_header.is_some() {
+                    return Ok(resp);
+                }
+                let transient = matches!(resp.status, 429 | 502 | 503 | 504);
+                if transient && attempt < max_retries {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(LlmError::Transport(msg)) => {
+                let safe_msg = privacy.redact_text(&msg);
+                let lower = safe_msg.to_ascii_lowercase();
+                let retryable = lower.contains("timed out")
+                    || lower.contains("connection reset")
+                    || lower.contains("temporarily unavailable");
+                if retryable && attempt < max_retries {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+                    continue;
+                }
+                return Err(LlmError::Transport(safe_msg));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+fn extract_balanced_json_object(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    let mut start_opt = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' if start_opt.is_some() => in_str = true,
+            b'{' => {
+                if start_opt.is_none() {
+                    start_opt = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = start_opt {
+                        return Some(&input[start..=idx]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_json_object_slice(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return Some(trimmed);
+    }
+    // Check fenced ```json ... ``` or ``` ... ``` blocks (both multi-line and single-line).
+    let mut rest = trimmed;
+    while let Some(start_fence) = rest.find("```") {
+        let after = &rest[start_fence + 3..];
+        if let Some(end_fence) = after.find("```") {
+            let inside = &after[..end_fence];
+            let body = if let Some(nl) = inside.find('\n') {
+                &inside[nl + 1..]
+            } else {
+                inside
+            };
+            let candidate = body.trim();
+            if candidate.starts_with('{') && candidate.ends_with('}') {
+                return Some(candidate);
+            }
+            if let Some(balanced) = extract_balanced_json_object(candidate) {
+                return Some(balanced);
+            }
+            rest = &after[end_fence + 3..];
+        } else {
+            break;
+        }
+    }
+    // Fallback: extract first balanced top-level `{ ... }` object amidst unfenced prose.
+    extract_balanced_json_object(trimmed)
+}
+
+fn json_i32(v: &JsonValue) -> Option<i32> {
+    match v {
+        JsonValue::Int(i) => i32::try_from(*i).ok(),
+        JsonValue::Float(f) if f.is_finite() => {
+            Some(f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+        }
+        _ => None,
+    }
+}
+
+fn parse_action_obj(
+    obj: &std::collections::BTreeMap<String, JsonValue>,
+    vision: Option<&EncodedVisionFrame>,
+) -> Option<Action> {
+    let kind = obj.get("type").and_then(JsonValue::as_str)?;
+    match kind.to_ascii_lowercase().as_str() {
+        "click" => {
+            let raw_x = json_i32(obj.get("x")?)?;
+            let raw_y = json_i32(obj.get("y")?)?;
+            let (x, y) = match vision {
+                Some(f) => f.map_point_to_desktop(raw_x, raw_y),
+                None => (raw_x, raw_y),
+            };
+            let button = match obj
+                .get("button")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("left")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "right" => MouseButton::Right,
+                "middle" => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            Some(Action::Click { x, y, button })
+        }
+        "type_text" | "type" => {
+            let text = obj.get("text").and_then(JsonValue::as_str)?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(Action::TypeText {
+                text: text.to_string(),
+            })
+        }
+        "press_key" | "key" => {
+            let key = obj.get("key").and_then(JsonValue::as_str)?;
+            if key.trim().is_empty() {
+                return None;
+            }
+            let modifiers = obj
+                .get("modifiers")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(|m| m.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Some(Action::PressKey {
+                key: key.to_string(),
+                modifiers,
+            })
+        }
+        "scroll" => {
+            let dx = obj.get("dx").and_then(json_i32).unwrap_or(0);
+            let dy = obj.get("dy").and_then(json_i32).unwrap_or(0);
+            Some(Action::Scroll {
+                delta_x: dx,
+                delta_y: dy,
+            })
+        }
+        "open_app" | "launch" => {
+            let app = obj
+                .get("app")
+                .or_else(|| obj.get("name"))
+                .and_then(JsonValue::as_str)?;
+            if app.trim().is_empty() {
+                return None;
+            }
+            Some(Action::OpenApp {
+                app_id: app.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_annotation_obj(
+    obj: &std::collections::BTreeMap<String, JsonValue>,
+    vision: Option<&EncodedVisionFrame>,
+    privacy: &PrivacyShield,
+) -> Option<GuideAnnotation> {
+    let kind = match obj
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("highlight")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "circle" => AnnotationKind::Circle,
+        "arrow" => AnnotationKind::Arrow,
+        "label" => AnnotationKind::Label,
+        _ => AnnotationKind::HighlightBox,
+    };
+    let raw_x = json_i32(obj.get("x")?)?;
+    let raw_y = json_i32(obj.get("y")?)?;
+    let raw_w = obj.get("width").and_then(json_i32).unwrap_or(80).max(1) as u32;
+    let raw_h = obj.get("height").and_then(json_i32).unwrap_or(40).max(1) as u32;
+    let (x, y, width, height) = match vision {
+        Some(f) => f.map_rect_to_desktop(raw_x, raw_y, raw_w, raw_h),
+        None => (raw_x, raw_y, raw_w, raw_h),
+    };
+    let label = obj
+        .get("label")
+        .and_then(JsonValue::as_str)
+        .map(|s| privacy.redact_text(s))
+        .unwrap_or_default();
+    let color_hex = obj
+        .get("color")
+        .and_then(JsonValue::as_str)
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok())
+        .unwrap_or(0x3b82f6);
+    Some(GuideAnnotation {
+        kind,
+        x,
+        y,
+        width,
+        height,
+        label,
+        color_hex,
+    })
+}
+
+/// Parses a structured JSON plan response (`reply`, `done`, `actions`, `annotations`) from the
+/// assistant text, mapping image-space coordinates back to physical desktop coordinates and
+/// redacting all user-visible strings. Falls back gracefully to a plain-text reply when the
+/// model responds in prose.
+pub fn parse_structured_plan_response(
+    raw_reply: &str,
+    vision: Option<&EncodedVisionFrame>,
+    privacy: &PrivacyShield,
+) -> LlmPlanResponse {
+    if let Some(json_slice) = extract_json_object_slice(raw_reply) {
+        if let Ok(JsonValue::Object(obj)) = parse_json(json_slice) {
+            let reply = obj
+                .get("reply")
+                .and_then(JsonValue::as_str)
+                .map(|r| privacy.redact_text(r))
+                .unwrap_or_default();
+
+            let mut actions = Vec::new();
+            if let Some(arr) = obj.get("actions").and_then(JsonValue::as_array) {
+                for item in arr.iter().take(MAX_BATCH_ACTIONS) {
+                    if let Some(a_obj) = item.as_object() {
+                        if let Some(act) = parse_action_obj(a_obj, vision) {
+                            actions.push(act);
+                        }
+                    }
+                }
+            } else if let Some(a_obj) = obj.get("action").and_then(JsonValue::as_object) {
+                if let Some(act) = parse_action_obj(a_obj, vision) {
+                    actions.push(act);
+                }
+            }
+
+            let mut annotations = Vec::new();
+            if let Some(arr) = obj.get("annotations").and_then(JsonValue::as_array) {
+                for item in arr.iter().take(MAX_ANNOTATIONS_PER_TURN) {
+                    if let Some(an_obj) = item.as_object() {
+                        if let Some(ann) = parse_annotation_obj(an_obj, vision, privacy) {
+                            annotations.push(ann);
+                        }
+                    }
+                }
+            }
+
+            let done = obj
+                .get("done")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(actions.is_empty());
+
+            return LlmPlanResponse {
+                proposed_action: actions.first().cloned(),
+                proposed_actions: actions,
+                annotations,
+                done,
+                assistant_reply: reply,
+                actual_cost_micros: None,
+            };
+        }
+    }
+
+    LlmPlanResponse {
+        proposed_action: None,
+        proposed_actions: Vec::new(),
+        annotations: Vec::new(),
+        done: true,
+        assistant_reply: privacy.redact_text(raw_reply),
+        actual_cost_micros: None,
+    }
+}
+
 impl<E: RawHttpExecutor> LlmTransport for HttpLlmTransport<E> {
     fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
         let wire = encode_wire_request(&self.provider, req)?;
-        let resp = self
-            .executor
-            .post_json(&wire, &self.http_cfg)
-            .map_err(|e| match e {
-                LlmError::Transport(m) => LlmError::Transport(self.privacy.redact_text(&m)),
-                other => other,
-            })?;
+        let resp = post_json_with_transient_retry(
+            &self.executor,
+            &wire,
+            &self.http_cfg,
+            &self.privacy,
+            2,
+        )?;
         validate_http_response(&resp, self.http_cfg.max_response_bytes)?;
         let reply = parse_assistant_reply_text(&resp.body)?;
-        Ok(LlmPlanResponse {
-            proposed_action: None,
-            assistant_reply: self.privacy.redact_text(&reply),
-            actual_cost_micros: None,
-        })
+        Ok(parse_structured_plan_response(
+            &reply,
+            req.vision_frame.as_ref(),
+            &self.privacy,
+        ))
     }
 }
 
@@ -315,6 +659,7 @@ fn json_str(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::llm::build_plan_request;
@@ -461,5 +806,107 @@ mod tests {
             Err(e) => panic!("local build failed: {e}"),
         };
         assert!(encode_wire_request(&local_cfg, &local_req).is_ok());
+    }
+
+    #[test]
+    fn multimodal_wire_encoding_embeds_base64_png_for_openai_and_anthropic() {
+        use crate::llm::build_multimodal_plan_request;
+        use crate::vision::{encode_screenshot_for_llm, ResolutionMode};
+        use pony_vesper_safety::ScreenshotBuffer;
+
+        let buf = ScreenshotBuffer {
+            width: 32,
+            height: 24,
+            rgba: vec![128u8; 32 * 24 * 4],
+            sensitive_regions: Vec::new(),
+        };
+        let frame =
+            encode_screenshot_for_llm(&buf, ResolutionMode::Routine, Some((10, 12))).unwrap();
+
+        let openai_cfg = ProviderConfig {
+            kind: LlmProviderKind::OpenRouter,
+            endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+            model: "deepseek/deepseek-chat".into(),
+            api_key: Redacted::new("sk-or-test".into()),
+            prompt_caching: false,
+            zero_data_retention: true,
+            max_tokens: 512,
+        };
+        let req = build_multimodal_plan_request(
+            &openai_cfg,
+            "click ok",
+            None,
+            Some(frame.clone()),
+            &[],
+            4,
+        )
+        .unwrap();
+        let wire = encode_wire_request(&openai_cfg, &req).unwrap();
+        assert!(wire.body_json.contains("image_url"));
+        assert!(wire.body_json.contains("data:image/png;base64,"));
+
+        let anth_cfg = ProviderConfig {
+            kind: LlmProviderKind::Anthropic,
+            endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+            model: "claude-sonnet-4".into(),
+            api_key: Redacted::new("sk-ant-test".into()),
+            prompt_caching: true,
+            zero_data_retention: true,
+            max_tokens: 512,
+        };
+        let areq = build_multimodal_plan_request(&anth_cfg, "click ok", None, Some(frame), &[], 4)
+            .unwrap();
+        let awire = encode_wire_request(&anth_cfg, &areq).unwrap();
+        assert!(awire.body_json.contains(r#""type":"image""#));
+        assert!(awire.body_json.contains(r#""media_type":"image/png""#));
+    }
+
+    #[test]
+    fn structured_plan_parser_extracts_batch_actions_annotations_and_scales_coords() {
+        use crate::vision::EncodedVisionFrame;
+
+        let frame = EncodedVisionFrame {
+            mime_type: "image/png",
+            base64_data: String::new(),
+            width: 1000,
+            height: 500,
+            orig_width: 2000,
+            orig_height: 1000,
+            dhash: 0,
+            png_bytes: 0,
+            cursor_pos: None,
+            crop_origin: (0, 0),
+        };
+        let raw = r#"```json
+{
+  "reply": "Clicking search and typing query",
+  "done": false,
+  "actions": [
+    {"type": "click", "x": 250, "y": 100, "button": "left"},
+    {"type": "type_text", "text": "hello world"},
+    {"type": "press_key", "key": "enter", "modifiers": []}
+  ],
+  "annotations": [
+    {"kind": "circle", "x": 250, "y": 100, "width": 60, "height": 30, "label": "Search box"}
+  ]
+}
+```"#;
+        let shield = PrivacyShield::default();
+        let parsed = parse_structured_plan_response(raw, Some(&frame), &shield);
+        assert!(!parsed.done);
+        assert_eq!(parsed.proposed_actions.len(), 3);
+        assert_eq!(
+            parsed.proposed_actions[0],
+            Action::Click {
+                x: 500,
+                y: 200,
+                button: MouseButton::Left
+            }
+        );
+        assert_eq!(parsed.annotations.len(), 1);
+        assert_eq!(parsed.annotations[0].x, 500);
+        assert_eq!(parsed.annotations[0].y, 200);
+        assert_eq!(parsed.annotations[0].width, 120);
+        assert_eq!(parsed.annotations[0].height, 60);
     }
 }

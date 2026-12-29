@@ -4,6 +4,12 @@
 
 Rust + GPUI (`=0.3.0`) implementation of **Pony-Vesper**, a voice-first desktop AI assistant with compile-time safety capabilities, fail-closed privacy shielding, ZDR-enforced BYOK LLM routing, and a strictly headless MCP JSON-RPC 2.0 stdio server.
 
+## Highlights in v0.2.0
+
+- **Multimodal Vision & Multi-Step Agent Loop**: Pure-`std` adaptive PNG/Deflate/Base64 screenshot encoder (`1024px` routine / `1280px` detail / `CloseUp` crop with `crop_origin` desktop coordinate mapping), `dHash` screen-change detection, structured batch action & guide-annotation JSON planning, mid-task steering, pause/resume, and fail-closed browser-domain privacy blocking.
+- **Floating StatusPill HUD, Click-Through InkOverlay & First-Run Onboarding**: Compact collapsible floating capsule (`CollapsedPill` / `ExpandedDrawer` / `Settings` / `Onboarding`) with live 5-bar RMS voice waveform, redacted `HeardLine` caption, draining OOB confirmation countdown with inline `Approve`/`Reject`, Win32 layered click-through `Win32InkOverlay` (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`), native system tray menu, and a keyless `$0` Try Demo onboarding flow.
+- **$0 Local Fast-Paths, `shortcuts.md` Macros & `WatchEye`**: Instant cross-platform window tiling (`snap left/right`, `maximize`, `minimize`, `switch window` + Chinese aliases), symlink-safe `shortcuts.md` macro loading (all actions routed through `SafetyGate` with `HighRisk` escalation for URLs/paths), and epoch-guarded lock-free `WatchEye` background screen/window monitoring with fail-closed `PrivacyShield`.
+
 ## Architecture (Strict Acyclic DAG)
 
 ```text

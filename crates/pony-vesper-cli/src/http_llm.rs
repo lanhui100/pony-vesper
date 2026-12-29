@@ -11,8 +11,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use pony_vesper_core::{
-    encode_wire_request, parse_assistant_reply_text, validate_http_response, HttpTransportConfig,
-    LlmError, LlmPlanRequest, LlmPlanResponse, LlmTransport, ProviderConfig, RawHttpExecutor,
+    encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
+    post_json_with_transient_retry, validate_http_response, HttpTransportConfig, LlmError,
+    LlmPlanRequest, LlmPlanResponse, LlmTransport, ProviderConfig, RawHttpExecutor,
 };
 use pony_vesper_safety::PrivacyShield;
 
@@ -149,22 +150,22 @@ impl<E: RawHttpExecutor> LlmTransport for DynamicHttpLlmTransport<E> {
             .clone();
 
         let wire = encode_wire_request(&provider, req)?;
-        let resp = self
-            .executor
-            .post_json(&wire, &self.http_cfg)
-            .map_err(|e| match e {
-                LlmError::Transport(m) => LlmError::Transport(self.privacy.redact_text(&m)),
-                other => other,
-            })?;
+        let resp = post_json_with_transient_retry(
+            &self.executor,
+            &wire,
+            &self.http_cfg,
+            &self.privacy,
+            2,
+        )?;
 
         validate_http_response(&resp, self.http_cfg.max_response_bytes)?;
         let reply = parse_assistant_reply_text(&resp.body)?;
 
-        Ok(LlmPlanResponse {
-            proposed_action: None,
-            assistant_reply: self.privacy.redact_text(&reply),
-            actual_cost_micros: None,
-        })
+        Ok(parse_structured_plan_response(
+            &reply,
+            req.vision_frame.as_ref(),
+            &self.privacy,
+        ))
     }
 }
 

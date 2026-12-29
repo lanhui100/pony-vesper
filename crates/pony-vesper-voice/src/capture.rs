@@ -3,6 +3,25 @@
 use crate::pipeline::{AsrEngine, VoiceError};
 use crate::vad::{EnergyVad, VadConfig, VadEvent};
 
+/// Computes a normalized `[0.0, 1.0]` microphone RMS level from 16-bit signed PCM samples
+/// for live HUD waveform visualization (pure `std`, NaN-safe).
+pub fn compute_pcm16_rms_normalized(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s);
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / (samples.len() as f64)).sqrt();
+    // 8000.0 corresponds to comfortable close-mic speech ceiling (~-12 dBFS).
+    let normalized = (rms / 8_000.0).clamp(0.0, 1.0);
+    normalized as f32
+}
+
 /// Encodes 16-bit signed mono PCM samples into a standard 44-byte header RIFF/WAVE payload.
 pub fn encode_pcm16_wav(samples: &[i16], sample_rate_hz: u32) -> Vec<u8> {
     let num_channels: u16 = 1;
@@ -189,5 +208,13 @@ mod tests {
             acc.push_frame(&quiet, &asr).expect("ok"),
             Some(VoiceCaptureEvent::Final("vesper open notepad".into()))
         );
+    }
+
+    #[test]
+    fn compute_pcm16_rms_normalized_handles_silence_speech_and_clipping() {
+        assert_eq!(compute_pcm16_rms_normalized(&[]), 0.0);
+        assert_eq!(compute_pcm16_rms_normalized(&[0, 0, 0]), 0.0);
+        assert!(compute_pcm16_rms_normalized(&[4000, -4000, 4000, -4000]) >= 0.49);
+        assert_eq!(compute_pcm16_rms_normalized(&[i16::MAX, i16::MIN]), 1.0);
     }
 }

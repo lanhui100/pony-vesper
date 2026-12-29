@@ -35,6 +35,16 @@ impl FastPathRouter {
             .insert(phrase.into().trim().to_ascii_lowercase(), actions);
     }
 
+    /// Loads `$0` local voice shortcuts parsed from a `shortcuts.md` document.
+    pub fn load_shortcuts_markdown(&mut self, markdown: &str) -> usize {
+        let parsed = crate::shortcuts::parse_shortcuts_markdown(markdown);
+        let count = parsed.len();
+        for sc in parsed {
+            self.register_shortcut(sc.trigger, sc.actions);
+        }
+        count
+    }
+
     pub fn preview_partial(&self, partial_text: &str) -> Option<FastPathPreview> {
         let lower = partial_text.trim().to_ascii_lowercase();
         if lower.is_empty() {
@@ -45,6 +55,8 @@ impl FastPathRouter {
             || lower == "undo"
             || lower == "stop"
             || lower == "sleep"
+            || is_window_tiling_command(&lower)
+            || crate::shortcuts::is_watch_command(&lower)
             || self.shortcuts.contains_key(&lower)
         {
             return Some(FastPathPreview {
@@ -80,9 +92,12 @@ impl FastPathRouter {
                 delta_y: 300,
             })]);
         }
+        if let Some(tiling_action) = resolve_window_tiling_action(&lower) {
+            return Some(vec![FastPathCommand::Action(tiling_action)]);
+        }
         if let Some(app) = lower.strip_prefix("open ") {
             let app_id = app.trim();
-            if !app_id.is_empty() {
+            if app_id.len() <= 64 && crate::shortcuts::is_valid_open_target(app_id) {
                 return Some(vec![FastPathCommand::Action(Action::OpenApp {
                     app_id: app_id.to_string(),
                 })]);
@@ -171,4 +186,72 @@ impl UndoStack {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn is_window_tiling_command(lower: &str) -> bool {
+    resolve_window_tiling_action(lower).is_some()
+}
+
+fn resolve_window_tiling_action(lower: &str) -> Option<Action> {
+    if matches!(
+        lower,
+        "snap left" | "tile left" | "dock left" | "左分屏" | "窗口左分屏"
+    ) {
+        #[cfg(target_os = "macos")]
+        let modifiers = vec!["Ctrl".into(), "Alt".into()];
+        #[cfg(not(target_os = "macos"))]
+        let modifiers = vec!["Meta".into()];
+        return Some(Action::PressKey {
+            key: "Left".into(),
+            modifiers,
+        });
+    }
+    if matches!(
+        lower,
+        "snap right" | "tile right" | "dock right" | "右分屏" | "窗口右分屏"
+    ) {
+        #[cfg(target_os = "macos")]
+        let modifiers = vec!["Ctrl".into(), "Alt".into()];
+        #[cfg(not(target_os = "macos"))]
+        let modifiers = vec!["Meta".into()];
+        return Some(Action::PressKey {
+            key: "Right".into(),
+            modifiers,
+        });
+    }
+    if matches!(lower, "maximize" | "maximize window" | "最大化") {
+        #[cfg(target_os = "macos")]
+        return Some(Action::PressKey {
+            key: "f".into(),
+            modifiers: vec!["Ctrl".into(), "Cmd".into()],
+        });
+        #[cfg(not(target_os = "macos"))]
+        return Some(Action::PressKey {
+            key: "Up".into(),
+            modifiers: vec!["Meta".into()],
+        });
+    }
+    if matches!(lower, "minimize" | "minimize window" | "最小化") {
+        #[cfg(target_os = "macos")]
+        return Some(Action::PressKey {
+            key: "m".into(),
+            modifiers: vec!["Cmd".into()],
+        });
+        #[cfg(not(target_os = "macos"))]
+        return Some(Action::PressKey {
+            key: "Down".into(),
+            modifiers: vec!["Meta".into()],
+        });
+    }
+    if matches!(lower, "switch window" | "切换窗口") {
+        #[cfg(target_os = "macos")]
+        let modifiers = vec!["Cmd".into()];
+        #[cfg(not(target_os = "macos"))]
+        let modifiers = vec!["Alt".into()];
+        return Some(Action::PressKey {
+            key: "Tab".into(),
+            modifiers,
+        });
+    }
+    None
 }
