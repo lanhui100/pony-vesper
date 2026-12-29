@@ -10,6 +10,7 @@
 
 pub mod config_store;
 pub mod http_llm;
+pub mod tinyasr_download;
 
 #[cfg(feature = "self-update")]
 pub mod self_update;
@@ -59,8 +60,12 @@ pub struct AppConfig {
     pub config_path: Option<PathBuf>,
     /// Pre-filtered non-secret environment variables safe to forward to OS child processes.
     pub safe_child_env: Vec<(String, String)>,
-    /// Optional local TinyASR model/VAD paths for CPU-only offline microphone transcription.
+    /// Optional explicit local TinyASR model/VAD paths for CPU-only offline microphone transcription.
     pub tinyasr: Option<TinyAsrConfig>,
+    /// Optional models directory for automatic pinned-SHA256 TinyASR + Silero VAD download.
+    pub tinyasr_models_dir: Option<PathBuf>,
+    /// Optional preferred TinyASR language hint (e.g. `zh`, `en`, `ja`, `ko`, `yue`).
+    pub tinyasr_language: Option<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -75,6 +80,8 @@ impl fmt::Debug for AppConfig {
             .field("os_backend", &self.os_backend)
             .field("config_path", &self.config_path)
             .field("tinyasr", &self.tinyasr)
+            .field("tinyasr_models_dir", &self.tinyasr_models_dir)
+            .field("tinyasr_language", &self.tinyasr_language)
             .finish_non_exhaustive()
     }
 }
@@ -101,6 +108,8 @@ impl Default for AppConfig {
             config_path: None,
             safe_child_env: Vec::new(),
             tinyasr: None,
+            tinyasr_models_dir: None,
+            tinyasr_language: None,
         }
     }
 }
@@ -249,6 +258,8 @@ pub fn run_mcp<R: BufRead, W: Write>(
         config_path: None,
         safe_child_env: config.safe_child_env.clone(),
         tinyasr: None,
+        tinyasr_models_dir: None,
+        tinyasr_language: None,
     };
 
     let engine = build_engine(&mcp_cfg, now_secs())?;
@@ -298,7 +309,9 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
 #[cfg(all(feature = "gpui-native", feature = "os-native", feature = "tinyasr"))]
 fn spawn_voice_capture_worker(
     controller: Arc<Mutex<UiController>>,
-    tinyasr_cfg: TinyAsrConfig,
+    explicit_cfg: Option<TinyAsrConfig>,
+    models_dir: Option<PathBuf>,
+    language: Option<String>,
     safe_env: Vec<(String, String)>,
     diagnostics: Arc<dyn DiagnosticsSink>,
     shutdown: ShutdownToken,
@@ -311,14 +324,55 @@ fn spawn_voice_capture_worker(
     let _ = std::thread::Builder::new()
         .name("pony-vesper-mic".into())
         .spawn(move || {
-            let asr = match TinyAsrEngine::load(&tinyasr_cfg) {
-                Ok(engine) => engine,
+            let set_status = |msg: &str| {
+                if let Ok(mut ctrl) = controller.lock() {
+                    ctrl.set_voice_status(msg);
+                }
+            };
+
+            let resolved_cfg = match explicit_cfg {
+                Some(cfg) => cfg,
+                None => {
+                    let Some(dir) = models_dir else {
+                        set_status("TinyASR not configured");
+                        return;
+                    };
+                    set_status("Checking TinyASR models...");
+                    match tinyasr_download::ensure_tinyasr_models(
+                        &dir,
+                        language.as_deref(),
+                        |status| {
+                            diagnostics.emit(DiagLevel::Info, "pony-vesper-voice", status);
+                            set_status(status);
+                        },
+                    ) {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            diagnostics.emit(
+                                DiagLevel::Warn,
+                                "pony-vesper-voice",
+                                &format!("TinyASR auto-download failed: {err}"),
+                            );
+                            set_status("TinyASR download failed");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            set_status("Loading TinyASR...");
+            let asr = match TinyAsrEngine::load(&resolved_cfg) {
+                Ok(engine) => {
+                    set_status("TinyASR Ready");
+                    engine
+                }
                 Err(err) => {
                     diagnostics.emit(
                         DiagLevel::Warn,
                         "pony-vesper-voice",
                         &format!("TinyASR disabled: {err}"),
                     );
+                    set_status("TinyASR load failed");
                     return;
                 }
             };
@@ -408,10 +462,12 @@ pub fn run_hud(
     if !shutdown.is_cancelled() {
         let shared = Arc::new(std::sync::Mutex::new(controller));
         #[cfg(all(feature = "os-native", feature = "tinyasr"))]
-        if let Some(ref tinyasr_cfg) = config.tinyasr {
+        if config.tinyasr.is_some() || config.tinyasr_models_dir.is_some() {
             spawn_voice_capture_worker(
                 Arc::clone(&shared),
-                tinyasr_cfg.clone(),
+                config.tinyasr.clone(),
+                config.tinyasr_models_dir.clone(),
+                config.tinyasr_language.clone(),
                 config.safe_child_env.clone(),
                 config.diagnostics.clone(),
                 shutdown.clone(),

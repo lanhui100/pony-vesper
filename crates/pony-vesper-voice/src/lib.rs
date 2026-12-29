@@ -27,8 +27,8 @@ pub use pipeline::{
 pub use tinyasr_engine::TinyAsrEngine;
 pub use tinyasr_engine::{
     discover_tinyasr_in_dir, format_word_pieces, is_valid_tzf_magic, normalize_quiet_pcm_for_vad,
-    p90_frame_rms, pcm_i16_to_f32, resolve_language_from_list, TinyAsrConfig, TinyAsrFileSpec,
-    TinyAsrPackSpec, TINYASR_PACKS, TINYASR_REPO_ID, TINYASR_REVISION, TINYASR_SAMPLE_RATE_HZ,
-    TINYASR_VAD,
+    p90_frame_rms, pcm_i16_to_f32, resolve_language_from_list, select_tinyasr_pack,
+    tinyasr_download_urls, tinyasr_local_filename, TinyAsrConfig, TinyAsrFileSpec, TinyAsrPackSpec,
+    TINYASR_PACKS, TINYASR_REPO_ID, TINYASR_REVISION, TINYASR_SAMPLE_RATE_HZ, TINYASR_VAD,
 };
 pub use vad::{EnergyVad, VadConfig, VadEvent};

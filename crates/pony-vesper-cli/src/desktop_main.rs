@@ -78,8 +78,17 @@ fn resolve_api_key_for(kind: LlmProviderKind) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_tinyasr_config(config_path: Option<&Path>) -> Option<TinyAsrConfig> {
-    let language = read_non_empty_env("PONY_VESPER_TINYASR_LANG");
+fn resolve_tinyasr_models_dir(config_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = read_non_empty_env("PONY_VESPER_TINYASR_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    config_path.and_then(Path::parent).map(|p| p.join("models"))
+}
+
+fn resolve_tinyasr_config(
+    models_dir: Option<&Path>,
+    language: Option<String>,
+) -> Option<TinyAsrConfig> {
     if let (Some(asr_model_path), Some(vad_model_path)) = (
         read_non_empty_env("PONY_VESPER_TINYASR_MODEL"),
         read_non_empty_env("PONY_VESPER_TINYASR_VAD"),
@@ -90,13 +99,7 @@ fn resolve_tinyasr_config(config_path: Option<&Path>) -> Option<TinyAsrConfig> {
             language,
         });
     }
-    if let Some(models_dir) = read_non_empty_env("PONY_VESPER_TINYASR_DIR") {
-        if let Some(found) = discover_tinyasr_in_dir(&PathBuf::from(models_dir), language.clone()) {
-            return Some(found);
-        }
-    }
-    let parent = config_path.and_then(Path::parent)?;
-    discover_tinyasr_in_dir(&parent.join("models"), language)
+    discover_tinyasr_in_dir(models_dir?, language)
 }
 
 fn main() -> ExitCode {
@@ -116,6 +119,10 @@ fn main() -> ExitCode {
         read_non_empty_env("HOME").as_deref(),
     );
 
+    let tinyasr_language = read_non_empty_env("PONY_VESPER_TINYASR_LANG");
+    let tinyasr_models_dir = resolve_tinyasr_models_dir(config_path.as_deref());
+    let tinyasr = resolve_tinyasr_config(tinyasr_models_dir.as_deref(), tinyasr_language.clone());
+
     let mut cfg = AppConfig {
         session_id: format!("pony-vesper-desktop-pid-{}", std::process::id()),
         has_interactive_ui: true,
@@ -123,7 +130,9 @@ fn main() -> ExitCode {
         diagnostics: sink.clone(),
         config_path: config_path.clone(),
         safe_child_env: collect_safe_child_env(),
-        tinyasr: resolve_tinyasr_config(config_path.as_deref()),
+        tinyasr,
+        tinyasr_models_dir,
+        tinyasr_language,
         ..AppConfig::default()
     };
 

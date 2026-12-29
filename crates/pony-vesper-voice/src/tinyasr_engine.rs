@@ -94,6 +94,44 @@ pub struct TinyAsrConfig {
     pub language: Option<String>,
 }
 
+/// Ordered HTTPS mirrors for downloading pinned `TelegramMessenger/TinyASR` files.
+pub const TINYASR_DOWNLOAD_HOSTS: &[&str] = &["https://huggingface.co", "https://hf-mirror.com"];
+
+/// Selects the pinned TinyASR language pack matching an optional language hint
+/// (defaults to Chinese `zh.tzf.gz` when unspecified or unrecognized).
+pub fn select_tinyasr_pack(language: Option<&str>) -> &'static TinyAsrPackSpec {
+    if let Some(req) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = req.to_ascii_lowercase();
+        let prefix = lower.split(['-', '_']).next().unwrap_or(&lower);
+        for pack in TINYASR_PACKS {
+            if pack.languages.iter().any(|&lang| {
+                let lp = lang.to_ascii_lowercase();
+                lp == lower || lp.split(['-', '_']).next() == Some(prefix)
+            }) {
+                return pack;
+            }
+        }
+    }
+    &TINYASR_PACKS[0]
+}
+
+/// Strips the remote `models/` prefix to produce a safe flat local filename.
+pub fn tinyasr_local_filename(remote_filename: &str) -> &str {
+    remote_filename
+        .rsplit('/')
+        .next()
+        .unwrap_or(remote_filename)
+}
+
+/// Builds ordered pinned HTTPS download URLs (Hugging Face primary, hf-mirror fallback).
+pub fn tinyasr_download_urls(remote_filename: &str) -> Vec<String> {
+    let trimmed = remote_filename.trim_start_matches('/');
+    TINYASR_DOWNLOAD_HOSTS
+        .iter()
+        .map(|host| format!("{host}/{TINYASR_REPO_ID}/resolve/{TINYASR_REVISION}/{trimmed}"))
+        .collect()
+}
+
 /// Discovers local TinyASR model + Silero VAD files inside `models_dir`, if present.
 pub fn discover_tinyasr_in_dir(
     models_dir: &Path,
@@ -516,5 +554,30 @@ mod tests {
         let quiet = vec![0.02f32; 640];
         let boosted = normalize_quiet_pcm_for_vad(&quiet).expect("boosted");
         assert!(p90_frame_rms(&boosted) > 0.07);
+    }
+
+    #[test]
+    fn select_pack_and_download_urls_are_pinned_https() {
+        assert_eq!(select_tinyasr_pack(None).filename, "models/zh.tzf.gz");
+        assert_eq!(
+            select_tinyasr_pack(Some("en-US")).filename,
+            "models/en-ru-uk.tzf.gz"
+        );
+        assert_eq!(select_tinyasr_pack(Some("ja")).filename, "models/ja.tzf.gz");
+        assert_eq!(select_tinyasr_pack(Some("ko")).filename, "models/ko.tzf.gz");
+        assert_eq!(
+            select_tinyasr_pack(Some("yue")).filename,
+            "models/yue.tzf.gz"
+        );
+        assert_eq!(
+            tinyasr_local_filename("models/silero_vad.onnx.gz"),
+            "silero_vad.onnx.gz"
+        );
+
+        let urls = tinyasr_download_urls(TINYASR_VAD.filename);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].starts_with("https://huggingface.co/TelegramMessenger/TinyASR/resolve/"));
+        assert!(urls[1].starts_with("https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/"));
+        assert!(urls.iter().all(|u| u.contains(TINYASR_REVISION)));
     }
 }

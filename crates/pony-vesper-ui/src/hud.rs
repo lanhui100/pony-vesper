@@ -98,6 +98,7 @@ pub struct ConfirmationCardModel {
 pub struct HudViewModel {
     pub state_label: &'static str,
     pub voice_muted: bool,
+    pub voice_status_redacted: String,
     pub settings_open: bool,
     pub partial_preview_redacted: Option<String>,
     pub last_reply_redacted: String,
@@ -117,6 +118,7 @@ pub enum HudCommand {
     RejectConfirmation,
     GlobalInterrupt,
     ToggleMute,
+    ClearHistory,
     OpenSettings,
     CloseSettings,
     ApplySettings {
@@ -132,6 +134,7 @@ pub struct UiController {
     overlay_window: Arc<dyn OverlayWindowExt>,
     tray: Arc<dyn TrayAdapter>,
     overlay_canvas: OverlayCanvasModel,
+    voice_status_redacted: String,
     settings_open: bool,
     settings: SettingsViewModel,
     chat_history: Vec<ChatEntry>,
@@ -161,6 +164,7 @@ impl UiController {
             overlay_window,
             tray,
             overlay_canvas: OverlayCanvasModel::new(),
+            voice_status_redacted: "Voice Idle".into(),
             settings_open: false,
             settings,
             chat_history: Vec::new(),
@@ -189,6 +193,14 @@ impl UiController {
 
     pub fn voice_state(&self) -> VoiceState {
         self.voice.state()
+    }
+
+    /// Updates the read-only voice subsystem status badge (e.g. TinyASR download or ready state).
+    pub fn set_voice_status(&mut self, raw_status: &str) {
+        let trimmed = raw_status.trim();
+        if !trimmed.is_empty() {
+            self.voice_status_redacted = self.redact_text(trimmed);
+        }
     }
 
     pub fn settings_view(&self) -> &SettingsViewModel {
@@ -383,6 +395,10 @@ impl UiController {
                 }
                 self.refresh(now_utc_secs)
             }
+            HudCommand::ClearHistory => {
+                self.chat_history.clear();
+                self.refresh(now_utc_secs)
+            }
             HudCommand::OpenSettings => {
                 self.settings_open = true;
                 self.refresh(now_utc_secs)
@@ -505,6 +521,7 @@ impl UiController {
         HudViewModel {
             state_label,
             voice_muted: self.voice.state() == VoiceState::Muted,
+            voice_status_redacted: self.voice_status_redacted.clone(),
             settings_open: self.settings_open,
             partial_preview_redacted,
             last_reply_redacted,

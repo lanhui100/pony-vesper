@@ -4,7 +4,7 @@
 //! (`rustc >= 1.95` with online crates.io access and a GPU/display server).
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     div, prelude::*, px, rgb, App, AsyncApp, Context, FocusHandle, Focusable, KeyDownEvent,
@@ -17,6 +17,24 @@ use crate::hud::{ChatRole, HudCommand, HudViewModel, UiController};
 use crate::settings::{SettingsDraft, SettingsViewModel};
 
 const MAX_INPUT_CHARS: usize = 2_048;
+const UI_POLL_INTERVAL_MS: u64 = 200;
+
+// Refined dark obsidian palette
+const BG_CANVAS: u32 = 0x0f1117;
+const BG_SURFACE: u32 = 0x161a23;
+const BG_ELEVATED: u32 = 0x1d2230;
+const BG_INPUT: u32 = 0x131720;
+const BG_INPUT_ACTIVE: u32 = 0x192030;
+const BORDER_SUBTLE: u32 = 0x252b3b;
+const BORDER_FOCUS: u32 = 0x3b82f6;
+const TEXT_PRIMARY: u32 = 0xf1f5f9;
+const TEXT_SECONDARY: u32 = 0x94a3b8;
+const TEXT_MUTED: u32 = 0x64748b;
+const ACCENT_BLUE: u32 = 0x2563eb;
+const ACCENT_BLUE_HOVER: u32 = 0x3b82f6;
+const ACCENT_GREEN: u32 = 0x16a34a;
+const ACCENT_AMBER: u32 = 0xd97706;
+const ACCENT_RED: u32 = 0xdc2626;
 
 fn now_utc_secs() -> u64 {
     SystemTime::now()
@@ -30,10 +48,35 @@ enum ActiveField {
     ChatInput,
     SettingsEndpoint,
     SettingsModel,
+    SettingsApiKey,
     SettingsBudgetUsd,
     SettingsWakeWord,
     SettingsSleepTimeout,
-    SettingsApiKey,
+}
+
+impl ActiveField {
+    const SETTINGS_ORDER: [Self; 6] = [
+        Self::SettingsEndpoint,
+        Self::SettingsModel,
+        Self::SettingsApiKey,
+        Self::SettingsBudgetUsd,
+        Self::SettingsWakeWord,
+        Self::SettingsSleepTimeout,
+    ];
+
+    fn cycle_settings(self, backwards: bool) -> Self {
+        let pos = Self::SETTINGS_ORDER
+            .iter()
+            .position(|&f| f == self)
+            .unwrap_or(0);
+        let len = Self::SETTINGS_ORDER.len();
+        let next = if backwards {
+            (pos + len - 1) % len
+        } else {
+            (pos + 1) % len
+        };
+        Self::SETTINGS_ORDER[next]
+    }
 }
 
 struct SettingsForm {
@@ -138,7 +181,11 @@ impl Focusable for PonyVesperHudView {
 }
 
 impl PonyVesperHudView {
-    pub fn new(controller: Arc<Mutex<UiController>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        controller: Arc<Mutex<UiController>>,
+        shutdown: ShutdownToken,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let snapshot = controller
             .lock()
             .ok()
@@ -146,6 +193,7 @@ impl PonyVesperHudView {
             .unwrap_or(HudViewModel {
                 state_label: "Idle",
                 voice_muted: false,
+                voice_status_redacted: "Voice Idle".into(),
                 settings_open: false,
                 partial_preview_redacted: None,
                 last_reply_redacted: String::new(),
@@ -164,6 +212,31 @@ impl PonyVesperHudView {
                 pending_confirmation: None,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
+
+        // Background UI sync loop: reflects live TinyASR downloads, voice partials,
+        // agent replies, and confirmation countdowns without requiring user clicks.
+        cx.spawn(async move |this, cx| {
+            while !shutdown.is_cancelled() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(UI_POLL_INTERVAL_MS))
+                    .await;
+                let updated = this.update(cx, |view, cx| {
+                    if let Ok(mut ctrl) = view.controller.lock() {
+                        if let Ok(vm) = ctrl.refresh(now_utc_secs()) {
+                            if vm != view.snapshot {
+                                view.snapshot = vm;
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             controller,
             focus_handle: cx.focus_handle(),
@@ -243,6 +316,20 @@ impl PonyVesperHudView {
         }
     }
 
+    fn clear_active_field(&mut self) {
+        match self.active_field {
+            ActiveField::ChatInput => self.chat_input.clear(),
+            ActiveField::SettingsEndpoint => self.settings_form.endpoint_url.clear(),
+            ActiveField::SettingsModel => self.settings_form.model.clear(),
+            ActiveField::SettingsBudgetUsd => self.settings_form.daily_budget_usd.clear(),
+            ActiveField::SettingsWakeWord => self.settings_form.wake_word.clear(),
+            ActiveField::SettingsSleepTimeout => self.settings_form.sleep_timeout_secs.clear(),
+            ActiveField::SettingsApiKey => {
+                self.settings_form.api_key_draft = Redacted::new(String::new());
+            }
+        }
+    }
+
     fn append_to_active_field(&mut self, text: &str) {
         let clean: String = text
             .chars()
@@ -304,18 +391,45 @@ impl PonyVesperHudView {
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        if (ks.modifiers.control || ks.modifiers.platform)
-            && !ks.modifiers.alt
-            && ks.key.eq_ignore_ascii_case("v")
-        {
-            if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.append_to_active_field(&clip);
-                cx.notify();
+        let cmd_or_ctrl = (ks.modifiers.control || ks.modifiers.platform) && !ks.modifiers.alt;
+
+        if cmd_or_ctrl {
+            if ks.key.eq_ignore_ascii_case("v") {
+                if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.append_to_active_field(&clip);
+                    cx.notify();
+                }
+                return;
             }
-            return;
+            if ks.key == "," {
+                if self.snapshot.settings_open {
+                    self.close_settings(cx);
+                } else {
+                    self.open_settings(cx);
+                }
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("k") && !self.snapshot.settings_open {
+                self.active_field = ActiveField::ChatInput;
+                cx.notify();
+                return;
+            }
+            if ks.key == "backspace" {
+                self.clear_active_field();
+                cx.notify();
+                return;
+            }
         }
 
         match ks.key.as_str() {
+            "tab" => {
+                if self.snapshot.settings_open {
+                    self.active_field = self.active_field.cycle_settings(ks.modifiers.shift);
+                } else {
+                    self.active_field = ActiveField::ChatInput;
+                }
+                cx.notify();
+            }
             "backspace" => {
                 self.backspace_active_field();
                 cx.notify();
@@ -345,44 +459,119 @@ impl PonyVesperHudView {
         }
     }
 
+    fn status_dot_color(&self) -> u32 {
+        if self.snapshot.voice_muted {
+            return ACCENT_AMBER;
+        }
+        match self.snapshot.state_label {
+            "Listening" | "Planning" | "Executing" => ACCENT_BLUE_HOVER,
+            "Awaiting Confirmation" => ACCENT_AMBER,
+            "Failed" | "Interrupted" => ACCENT_RED,
+            _ => ACCENT_GREEN,
+        }
+    }
+
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mute_label = if self.snapshot.voice_muted {
-            "Unmute"
+            "Unmute Mic"
         } else {
-            "Mute"
+            "Mute Mic"
         };
         let mute_bg = if self.snapshot.voice_muted {
-            rgb(0x5f4318)
+            rgb(0x452d0d)
         } else {
-            rgb(0x282c34)
+            rgb(BG_ELEVATED)
+        };
+        let mute_border = if self.snapshot.voice_muted {
+            rgb(ACCENT_AMBER)
+        } else {
+            rgb(BORDER_SUBTLE)
         };
         let settings_label = if self.snapshot.settings_open {
-            "Back"
+            "Back to Chat"
         } else {
             "Settings"
         };
         let settings_open = self.snapshot.settings_open;
+        let dot_color = self.status_dot_color();
+        let short_model = self
+            .snapshot
+            .settings
+            .model
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.snapshot.settings.model)
+            .to_string();
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            .pb(px(10.0))
+            .gap(px(10.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded(px(12.0))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(format!("Pony-Vesper · {}", self.snapshot.state_label))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .bg(rgb(0x232730))
-                            .text_color(rgb(0x9aa0a6))
-                            .rounded(px(6.0))
-                            .child(self.snapshot.cost_display.clone()),
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded(px(99.0))
+                            .bg(rgb(dot_color)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("Pony-Vesper"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .bg(rgb(BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .rounded(px(99.0))
+                                            .child(self.snapshot.state_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .bg(rgb(0x132238))
+                                            .text_color(rgb(0x93c5fd))
+                                            .rounded(px(99.0))
+                                            .child(short_model),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .pt(px(2.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("ASR: {}", self.snapshot.voice_status_redacted))
+                                    .child(format!("Budget: {}", self.snapshot.cost_display)),
+                            ),
                     ),
             )
             .child(
@@ -394,9 +583,14 @@ impl PonyVesperHudView {
                         div()
                             .id("btn-mute")
                             .px(px(10.0))
-                            .py(px(5.0))
+                            .py(px(6.0))
                             .bg(mute_bg)
-                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(mute_border)
+                            .rounded(px(8.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x283044)))
                             .child(mute_label)
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 let _ = this.dispatch(HudCommand::ToggleMute, cx);
@@ -406,9 +600,14 @@ impl PonyVesperHudView {
                         div()
                             .id("btn-interrupt")
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .bg(rgb(0x6b2121))
-                            .rounded(px(6.0))
+                            .py(px(6.0))
+                            .bg(rgb(0x451a1a))
+                            .border_1()
+                            .border_color(rgb(0x7f1d1d))
+                            .rounded(px(8.0))
+                            .text_color(rgb(0xfecaca))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x7f1d1d)))
                             .child("Stop")
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 let _ = this.dispatch(HudCommand::GlobalInterrupt, cx);
@@ -416,11 +615,33 @@ impl PonyVesperHudView {
                     )
                     .child(
                         div()
-                            .id("btn-settings")
+                            .id("btn-clear")
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .bg(rgb(0x2b3a55))
-                            .rounded(px(6.0))
+                            .py(px(6.0))
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .rounded(px(8.0))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x283044)))
+                            .child("Clear")
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                let _ = this.dispatch(HudCommand::ClearHistory, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-settings")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .bg(rgb(0x1e3a5f))
+                            .border_1()
+                            .border_color(rgb(0x2563eb))
+                            .rounded(px(8.0))
+                            .text_color(rgb(0xe0f2fe))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(ACCENT_BLUE)))
                             .child(settings_label)
                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                 if settings_open {
@@ -444,35 +665,50 @@ impl PonyVesperHudView {
     ) -> impl IntoElement {
         let is_active = self.active_field == field;
         let bg = if is_active {
-            rgb(0x262c38)
+            rgb(BG_INPUT_ACTIVE)
         } else {
-            rgb(0x1e222a)
+            rgb(BG_INPUT)
         };
-        let shown = if display_value.is_empty() {
-            placeholder.to_string()
+        let border = if is_active {
+            rgb(BORDER_FOCUS)
+        } else {
+            rgb(BORDER_SUBTLE)
+        };
+        let is_empty = display_value.is_empty();
+        let shown = if is_empty {
+            if is_active {
+                "▎".to_string()
+            } else {
+                placeholder.to_string()
+            }
+        } else if is_active {
+            format!("{display_value}▎")
         } else {
             display_value
         };
-        let text_col = if is_active {
-            rgb(0xffffff)
+        let text_col = if is_empty && !is_active {
+            rgb(TEXT_MUTED)
         } else {
-            rgb(0xd0d4dc)
+            rgb(TEXT_PRIMARY)
         };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(div().text_color(rgb(0x9aa0a6)).child(label))
+            .gap(px(5.0))
+            .child(div().text_color(rgb(TEXT_SECONDARY)).child(label))
             .child(
                 div()
                     .id(id)
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
                     .bg(bg)
+                    .border_1()
+                    .border_color(border)
                     .text_color(text_col)
-                    .rounded(px(6.0))
+                    .rounded(px(8.0))
+                    .cursor_text()
                     .child(shown)
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.active_field = field;
@@ -484,14 +720,19 @@ impl PonyVesperHudView {
 
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let zdr_label = if self.settings_form.zero_data_retention {
-            "Zero Data Retention (ZDR): ON"
+            "Zero Data Retention (ZDR): ON — strict allowlisted HTTPS only"
         } else {
-            "Zero Data Retention (ZDR): OFF"
+            "Zero Data Retention (ZDR): OFF — custom endpoint allowed"
         };
         let zdr_bg = if self.settings_form.zero_data_retention {
-            rgb(0x1e5e3e)
+            rgb(0x103324)
         } else {
-            rgb(0x4b3b22)
+            rgb(0x3b2a12)
+        };
+        let zdr_border = if self.settings_form.zero_data_retention {
+            rgb(ACCENT_GREEN)
+        } else {
+            rgb(ACCENT_AMBER)
         };
         let api_key_dots = if self.settings_form.api_key_draft.expose().is_empty() {
             String::new()
@@ -500,114 +741,207 @@ impl PonyVesperHudView {
         };
 
         div()
+            .id("settings-scroll")
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .bg(rgb(0x1b1e25))
-            .rounded(px(8.0))
-            .child(div().text_color(rgb(0x9aa0a6)).child(format!(
-                "Current API Key: {}",
-                self.snapshot.settings.api_key_masked
-            )))
-            .child(self.render_field(
-                "field-endpoint",
-                "LLM Endpoint URL",
-                self.settings_form.endpoint_url.clone(),
-                "https://openrouter.ai/api/v1/chat/completions",
-                ActiveField::SettingsEndpoint,
-                cx,
-            ))
-            .child(self.render_field(
-                "field-model",
-                "Model",
-                self.settings_form.model.clone(),
-                "anthropic/claude-sonnet-4",
-                ActiveField::SettingsModel,
-                cx,
-            ))
-            .child(self.render_field(
-                "field-api-key",
-                "New API Key (leave empty to keep existing; Ctrl+V supported)",
-                api_key_dots,
-                "Paste API key (masked)...",
-                ActiveField::SettingsApiKey,
-                cx,
-            ))
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap(px(10.0))
-                    .child(div().flex_1().child(self.render_field(
-                        "field-budget",
-                        "Daily Budget (USD)",
-                        self.settings_form.daily_budget_usd.clone(),
-                        "5.00",
-                        ActiveField::SettingsBudgetUsd,
-                        cx,
-                    )))
-                    .child(div().flex_1().child(self.render_field(
-                        "field-wake",
-                        "Wake Word",
-                        self.settings_form.wake_word.clone(),
-                        "vesper",
-                        ActiveField::SettingsWakeWord,
-                        cx,
-                    )))
-                    .child(div().flex_1().child(self.render_field(
-                        "field-timeout",
-                        "Sleep Timeout (s)",
-                        self.settings_form.sleep_timeout_secs.clone(),
-                        "30",
-                        ActiveField::SettingsSleepTimeout,
-                        cx,
-                    ))),
-            )
-            .child(
-                div()
-                    .id("btn-toggle-zdr")
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .bg(zdr_bg)
-                    .rounded(px(6.0))
-                    .child(zdr_label)
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.settings_form.zero_data_retention =
-                            !this.settings_form.zero_data_retention;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .pt(px(6.0))
+                    .p(px(14.0))
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .rounded(px(12.0))
                     .child(
                         div()
-                            .id("btn-save-settings")
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .bg(rgb(0x1e8e3e))
-                            .rounded(px(6.0))
-                            .child("Save Settings")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("LLM Provider & Privacy"),
+                            )
+                            .child(div().text_color(rgb(TEXT_MUTED)).child(format!(
+                                "API Key: {}",
+                                self.snapshot.settings.api_key_masked
+                            ))),
+                    )
+                    .child(self.render_field(
+                        "field-endpoint",
+                        "LLM Endpoint URL",
+                        self.settings_form.endpoint_url.clone(),
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        ActiveField::SettingsEndpoint,
+                        cx,
+                    ))
+                    .child(self.render_field(
+                        "field-model",
+                        "Model",
+                        self.settings_form.model.clone(),
+                        "anthropic/claude-sonnet-4",
+                        ActiveField::SettingsModel,
+                        cx,
+                    ))
+                    .child(self.render_field(
+                        "field-api-key",
+                        "New API Key (memory only, never written to disk; Ctrl+V supported)",
+                        api_key_dots,
+                        "Paste API key (masked)...",
+                        ActiveField::SettingsApiKey,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("btn-toggle-zdr")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .bg(zdr_bg)
+                            .border_1()
+                            .border_color(zdr_border)
+                            .rounded(px(8.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .child(zdr_label)
                             .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.save_settings(cx);
+                                this.settings_form.zero_data_retention =
+                                    !this.settings_form.zero_data_retention;
+                                cx.notify();
                             })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(14.0))
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .rounded(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Local Voice (TinyASR) & Budget"),
+                            )
+                            .child(div().text_color(rgb(TEXT_MUTED)).child(format!(
+                                "Status: {}",
+                                self.snapshot.voice_status_redacted
+                            ))),
                     )
                     .child(
                         div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(div().flex_1().child(self.render_field(
+                                "field-budget",
+                                "Daily Budget (USD)",
+                                self.settings_form.daily_budget_usd.clone(),
+                                "5.00",
+                                ActiveField::SettingsBudgetUsd,
+                                cx,
+                            )))
+                            .child(div().flex_1().child(self.render_field(
+                                "field-wake",
+                                "Wake Word",
+                                self.settings_form.wake_word.clone(),
+                                "vesper",
+                                ActiveField::SettingsWakeWord,
+                                cx,
+                            )))
+                            .child(div().flex_1().child(self.render_field(
+                                "field-timeout",
+                                "Sleep Timeout (s)",
+                                self.settings_form.sleep_timeout_secs.clone(),
+                                "30",
+                                ActiveField::SettingsSleepTimeout,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Shortcuts: Tab / Shift+Tab switch field · Enter save · Esc cancel · Ctrl+Backspace clear field"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
                             .id("btn-cancel-settings")
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .bg(rgb(0x303642))
-                            .rounded(px(6.0))
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .rounded(px(8.0))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x283044)))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.close_settings(cx);
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-save-settings")
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .bg(rgb(ACCENT_GREEN))
+                            .rounded(px(8.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x22c55e)))
+                            .child("Save Settings")
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.save_settings(cx);
+                            })),
                     ),
             )
+    }
+
+    fn render_quick_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        prompt: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px(px(12.0))
+            .py(px(7.0))
+            .bg(rgb(BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded(px(99.0))
+            .text_color(rgb(TEXT_PRIMARY))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x243047)).border_color(rgb(BORDER_FOCUS)))
+            .child(label)
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                let _ = this.dispatch(HudCommand::SubmitText(prompt.to_string()), cx);
+            }))
     }
 
     fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -616,34 +950,142 @@ impl PonyVesperHudView {
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .bg(rgb(0x1b1e25))
-            .rounded(px(8.0))
+            .gap(px(10.0))
+            .p(px(14.0))
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded(px(12.0))
             .min_h(px(0.0))
             .overflow_y_scroll();
 
         if self.snapshot.chat_history.is_empty() {
             messages = messages.child(
                 div()
-                    .text_color(rgb(0x9aa0a6))
-                    .child("Welcome to Pony-Vesper. Type a command below and press Enter, or open Settings to configure your API key and model."),
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .bg(rgb(BG_INPUT))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .rounded(px(10.0))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Ready to assist on your desktop"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(format!(
+                                "Speak your wake word (\"{}\") with local TinyASR, or type a command below. High-risk actions always pause for out-of-band approval.",
+                                self.snapshot.settings.wake_word
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(self.render_quick_chip(
+                                "chip-screen",
+                                "What is on my screen?",
+                                "Describe the active window on my screen.",
+                                cx,
+                            ))
+                            .child(self.render_quick_chip(
+                                "chip-notepad",
+                                "Open Notepad",
+                                "Open Notepad for quick notes.",
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("chip-settings")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .bg(rgb(0x17253b))
+                                    .border_1()
+                                    .border_color(rgb(0x2563eb))
+                                    .rounded(px(99.0))
+                                    .text_color(rgb(0xbfdbfe))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(ACCENT_BLUE)))
+                                    .child("Configure API Key & Model")
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.open_settings(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Shortcuts: Enter send · Esc interrupt · Ctrl+, settings · Ctrl+K focus input"),
+                    ),
             );
         } else {
             for entry in &self.snapshot.chat_history {
-                let (prefix, bg, color) = match entry.role {
-                    ChatRole::User => ("You", rgb(0x24344d), rgb(0xe8eaed)),
-                    ChatRole::Assistant => ("Vesper", rgb(0x232730), rgb(0xe8eaed)),
-                    ChatRole::System => ("System", rgb(0x262930), rgb(0x9aa0a6)),
-                };
-                messages = messages.child(
-                    div()
-                        .p(px(8.0))
-                        .bg(bg)
-                        .text_color(color)
-                        .rounded(px(6.0))
-                        .child(format!("{prefix}: {}", entry.text_redacted)),
-                );
+                match entry.role {
+                    ChatRole::User => {
+                        messages = messages.child(
+                            div().flex().justify_end().child(
+                                div()
+                                    .max_w(px(580.0))
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .bg(rgb(0x1d3557))
+                                    .border_1()
+                                    .border_color(rgb(0x2b4c7e))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .rounded(px(10.0))
+                                    .child(entry.text_redacted.clone()),
+                            ),
+                        );
+                    }
+                    ChatRole::Assistant => {
+                        messages = messages.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .max_w(px(640.0))
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .bg(rgb(BG_ELEVATED))
+                                .border_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .rounded(px(10.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0x93c5fd))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("Vesper"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(entry.text_redacted.clone()),
+                                ),
+                        );
+                    }
+                    ChatRole::System => {
+                        messages = messages.child(
+                            div().flex().justify_center().child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .bg(rgb(BG_INPUT))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .rounded(px(99.0))
+                                    .child(entry.text_redacted.clone()),
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -658,12 +1100,24 @@ impl PonyVesperHudView {
         if let Some(ref preview) = self.snapshot.partial_preview_redacted {
             container = container.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .bg(rgb(0x20242c))
-                    .text_color(rgb(0x9aa0a6))
-                    .rounded(px(6.0))
-                    .child(format!("Preview: {preview}")),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .bg(rgb(0x132033))
+                    .border_1()
+                    .border_color(rgb(0x1e40af))
+                    .text_color(rgb(0xbfdbfe))
+                    .rounded(px(10.0))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(99.0))
+                            .bg(rgb(ACCENT_BLUE_HOVER)),
+                    )
+                    .child(format!("Hearing: {preview}")),
             );
         }
 
@@ -673,14 +1127,38 @@ impl PonyVesperHudView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .p(px(10.0))
-                    .bg(rgb(0x2b1d1d))
-                    .rounded(px(8.0))
-                    .child(format!(
-                        "Confirm High-Risk Action ({}s): {}",
-                        card.expires_in_secs, card.summary_redacted
-                    ))
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .bg(rgb(0x2a1815))
+                    .border_1()
+                    .border_color(rgb(ACCENT_AMBER))
+                    .rounded(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xfde68a))
+                                    .child("Out-of-Band Approval Required"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .bg(rgb(0x451a03))
+                                    .text_color(rgb(0xfcd34d))
+                                    .rounded(px(99.0))
+                                    .child(format!("{}s remaining", card.expires_in_secs)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(card.summary_redacted.clone()),
+                    )
                     .child(
                         div()
                             .flex()
@@ -688,11 +1166,15 @@ impl PonyVesperHudView {
                             .child(
                                 div()
                                     .id("btn-approve")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .bg(rgb(0x1e8e3e))
-                                    .rounded(px(6.0))
-                                    .child("Approve")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .bg(rgb(ACCENT_GREEN))
+                                    .rounded(px(8.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x22c55e)))
+                                    .child("Approve Action")
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         let _ = this.dispatch(
                                             HudCommand::ApproveConfirmation {
@@ -705,10 +1187,13 @@ impl PonyVesperHudView {
                             .child(
                                 div()
                                     .id("btn-reject")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .bg(rgb(0xd93025))
-                                    .rounded(px(6.0))
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .bg(rgb(ACCENT_RED))
+                                    .rounded(px(8.0))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0xef4444)))
                                     .child("Reject")
                                     .on_click(cx.listener(|this, _ev, _win, cx| {
                                         let _ = this.dispatch(HudCommand::RejectConfirmation, cx);
@@ -718,15 +1203,27 @@ impl PonyVesperHudView {
             );
         }
 
+        let input_focused = self.active_field == ActiveField::ChatInput;
         let input_shown = if self.chat_input.is_empty() {
-            "Type a message or command, then press Enter...".to_string()
+            if input_focused {
+                "▎Type a command or ask about your screen...".to_string()
+            } else {
+                "Type a command or ask about your screen...".to_string()
+            }
+        } else if input_focused {
+            format!("{}▎", self.chat_input)
         } else {
             self.chat_input.clone()
         };
         let input_color = if self.chat_input.is_empty() {
-            rgb(0x7c8490)
+            rgb(TEXT_MUTED)
         } else {
-            rgb(0xffffff)
+            rgb(TEXT_PRIMARY)
+        };
+        let input_border = if input_focused {
+            rgb(BORDER_FOCUS)
+        } else {
+            rgb(BORDER_SUBTLE)
         };
 
         container.child(
@@ -734,15 +1231,19 @@ impl PonyVesperHudView {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
+                .p(px(6.0))
+                .bg(rgb(BG_SURFACE))
+                .border_1()
+                .border_color(input_border)
+                .rounded(px(12.0))
                 .child(
                     div()
                         .id("chat-input")
                         .flex_1()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .bg(rgb(0x222630))
+                        .px(px(10.0))
+                        .py(px(8.0))
                         .text_color(input_color)
-                        .rounded(px(6.0))
+                        .cursor_text()
                         .child(input_shown)
                         .on_click(cx.listener(|this, _ev, window, cx| {
                             this.active_field = ActiveField::ChatInput;
@@ -753,10 +1254,14 @@ impl PonyVesperHudView {
                 .child(
                     div()
                         .id("btn-send")
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .bg(rgb(0x1a73e8))
-                        .rounded(px(6.0))
+                        .px(px(18.0))
+                        .py(px(8.0))
+                        .bg(rgb(ACCENT_BLUE))
+                        .rounded(px(8.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(ACCENT_BLUE_HOVER)))
                         .child("Send")
                         .on_click(cx.listener(|this, _ev, _win, cx| {
                             this.submit_chat(cx);
@@ -784,10 +1289,10 @@ impl Render for PonyVesperHudView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .p(px(16.0))
-            .bg(rgb(0x16181d))
-            .text_color(rgb(0xe8eaed))
+            .bg(rgb(BG_CANVAS))
+            .text_color(rgb(TEXT_PRIMARY))
             .child(self.render_top_bar(cx));
 
         if let Some(ref err_msg) = self.last_error_redacted {
@@ -796,18 +1301,24 @@ impl Render for PonyVesperHudView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .p(px(8.0))
-                    .bg(rgb(0x3a1d1d))
-                    .text_color(rgb(0xf28b82))
-                    .rounded(px(6.0))
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(rgb(0x311518))
+                    .border_1()
+                    .border_color(rgb(0x991b1b))
+                    .text_color(rgb(0xfca5a5))
+                    .rounded(px(10.0))
                     .child(format!("Error: {err_msg}"))
                     .child(
                         div()
                             .id("btn-dismiss-error")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .bg(rgb(0x522a2a))
-                            .rounded(px(4.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .bg(rgb(0x5c2329))
+                            .rounded(px(6.0))
+                            .text_color(rgb(0xfee2e2))
+                            .cursor_pointer()
                             .child("Dismiss")
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.last_error_redacted = None;
@@ -838,10 +1349,10 @@ pub fn run_gpui_hud(controller: Arc<Mutex<UiController>>, shutdown: ShutdownToke
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                     None,
-                    gpui::size(px(840.0), px(620.0)),
+                    gpui::size(px(880.0), px(660.0)),
                     cx,
                 ))),
-                window_min_size: Some(gpui::size(px(520.0), px(400.0))),
+                window_min_size: Some(gpui::size(px(560.0), px(440.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Pony-Vesper".into()),
                     appears_transparent: false,
@@ -857,8 +1368,9 @@ pub fn run_gpui_hud(controller: Arc<Mutex<UiController>>, shutdown: ShutdownToke
                 ..Default::default()
             };
             let ctrl_for_err = Arc::clone(&controller);
+            let stop_for_view = shutdown.clone();
             let opening = cx.open_window(options, move |window, cx| {
-                let view = cx.new(|cx| PonyVesperHudView::new(controller, cx));
+                let view = cx.new(|cx| PonyVesperHudView::new(controller, stop_for_view, cx));
                 let handle = view.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
                 view
