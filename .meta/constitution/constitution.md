@@ -1,0 +1,23 @@
+# 宪法（Constitution）—— 单一真相源
+
+> 本文件是本项目工程化命约的单一真相源。根目录 AGENTS.md / CLAUDE.md 的常载命约由本文件投影派生（`ponygo sync`），标记区 `<!-- BEGIN constitution -->` … `<!-- END constitution -->`。禁止手编投影区。
+
+## 槽位（实例化时填写）
+| 槽位 | 应填内容 |
+|---|---|
+| 项目名 | pony-vesper |
+| 一句话定位 | 待定（草案，待人确认）：pony 系列的新项目初始骨架 |
+| 技术栈 | 待定（草案，待人确认）：仓库当前为空骨架，尚无 manifest |
+| 成熟度目标 | L2 |
+
+<!-- sync-body --><!-- 投影体起点：ponygo sync 从此锚点之后抽取（语言无关；勿删，删了回退中文标题匹配） -->
+
+## 常载命约（Standing Orders）
+1. 任何非平凡变更都要落为 `.agents/notes/` 下一条带 `## Alternatives considered` 的决策记录（程序与校准样例见 `.agents/skills/write-adr/SKILL.md`）。
+2. 凡机械可查的承诺，配一条非零退出的命令；机器到不了的，显式标注"靠 review"。
+3. 删除代码前先搜消费者；恢复条件立法，拒绝"以后可能用得上"式怀旧。
+4. 每个事实一个家：文档治理规则的家是 `docs/AGENTS.md`（agent 自动加载），人读契约是 README——写文档先找它的家，不另起炉灶；改行为/契约的那次提交同步更新对应文档（same-commit，dsh 实证）。
+5. 编码前先读规范：动手修改代码前先加载并遵循本项目编码与文档规范（`docs/AGENTS.md` 及项目自建的 `docs/core-guidelines/`），而非留到提交前才自审；凡脚本可查的新规同提交配门禁（G.3）。
+
+## 停止线
+槽位未填时本文件为模板态：sync 投影的是**引导内容（bootstrap）**而非命约——指引 AI agent 完成填槽与首篇决策；槽位填妥重跑 sync 后引导自动被命约替换。成熟度目标（meta.yaml level）是硬上限，达到前不抢跑下一档。

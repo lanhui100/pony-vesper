@@ -1,0 +1,35 @@
+# ponygo 治理门（A5 = 薄适配器）：门禁逻辑本体在 .meta/gates/ci-verify.sh（A4），
+# 换 forge 只换这几行壳；本地等价命令 = bash .meta/gates/ci-verify.sh
+name: ponygo-governance
+permissions:
+  contents: read
+on:
+  push:
+  pull_request:
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash .meta/gates/ci-verify.sh
+      - name: ponygo 判据面（status）
+        # 2.1/2.4/2.5/2.6/1.2/1.9b/1.9c 只在 CLI 判定，A4 看不到（实测「CI 绿 / status 红」）。
+        # 实例自带 CLI 才跑；未携带 → WARN + exit 0（如实声明"判据面未验证"，不是通过）。
+        run: |
+          CLI=""
+          if [ -x ./ponygo ]; then
+            CLI=./ponygo
+          elif [ -n "${PONYGO_BIN:-}" ]; then
+            if [ -x "${PONYGO_BIN}" ]; then
+              CLI="${PONYGO_BIN}"
+            else
+              echo "::warning::PONYGO_BIN=${PONYGO_BIN} 已设置但不可执行（手误？）→ 判据面 2.1/2.4/2.5/2.6 未验证（这不是通过）"
+              exit 0
+            fi
+          fi
+          if [ -z "$CLI" ]; then
+            echo "::warning::实例未携带 ponygo CLI（./ponygo 或 PONYGO_BIN）→ 判据面 2.1/2.4/2.5/2.6 未验证（这不是通过）"
+            exit 0
+          fi
+          bash "$CLI" status
