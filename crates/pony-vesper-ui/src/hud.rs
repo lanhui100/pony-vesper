@@ -2,6 +2,7 @@
 //! `OverlayWindowExt`, and `TrayAdapter`.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pony_vesper_core::{
@@ -228,6 +229,9 @@ pub struct UiController {
     hud_visible: bool,
     settings: SettingsViewModel,
     chat_history: Vec<ChatEntry>,
+    demo_annotations: Vec<GuideAnnotation>,
+    worker_busy: Arc<AtomicBool>,
+    run_epoch: Arc<AtomicU64>,
     on_settings_saved: Option<SettingsSavedCallback>,
     diagnostics: Arc<dyn DiagnosticsSink>,
 }
@@ -265,6 +269,9 @@ impl UiController {
             hud_visible: true,
             settings,
             chat_history: Vec::new(),
+            demo_annotations: Vec::new(),
+            worker_busy: Arc::new(AtomicBool::new(false)),
+            run_epoch: Arc::new(AtomicU64::new(1)),
             on_settings_saved: None,
             diagnostics: Arc::new(NoopDiagnosticsSink),
         })
@@ -373,6 +380,28 @@ impl UiController {
 
     /// Prepares a finalized voice transcript under lock and returns `(command, source)` for
     /// non-blocking multi-step execution off the `UiController` mutex.
+    /// Shared atomic busy flag across GPUI text workers and voice capture workers,
+    /// preventing split-flag `CoreError::EngineBusy` races.
+    pub fn worker_busy_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.worker_busy)
+    }
+
+    /// Shared monotonic run epoch bumped on every new run, `GlobalInterrupt`, and `ClearHistory`
+    /// so stale background workers can never overwrite state, re-draw `InkOverlay`, or speak TTS.
+    pub fn run_epoch_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.run_epoch)
+    }
+
+    /// Advances and returns the active run epoch for a newly spawned background worker.
+    pub fn begin_run_epoch(&self) -> u64 {
+        self.run_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns `true` if `epoch` still matches the latest non-cancelled run epoch.
+    pub fn is_run_epoch_current(&self, epoch: u64) -> bool {
+        self.run_epoch.load(Ordering::Acquire) == epoch
+    }
+
     pub fn prepare_voice_final(
         &mut self,
         raw_final: &str,
@@ -381,7 +410,12 @@ impl UiController {
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
                 self.push_chat(ChatRole::User, &command);
-                self.step_status = "Planning...".to_string();
+                if !self.engine.is_running_goal()
+                    && !self.worker_busy.load(Ordering::Acquire)
+                    && !self.engine.is_urgent_stop_command(&command)
+                {
+                    self.step_status = "Planning...".to_string();
+                }
                 Some((command, source))
             }
             VoiceAction::WakeOnly | VoiceAction::Ignored | VoiceAction::PreviewOnly(_) => None,
@@ -395,22 +429,40 @@ impl UiController {
             return Err(UiError::EmptyInput);
         }
         self.push_chat(ChatRole::User, trimmed);
-        self.step_status = "Planning...".to_string();
+        if !self.engine.is_running_goal()
+            && !self.worker_busy.load(Ordering::Acquire)
+            && !self.engine.is_urgent_stop_command(trimmed)
+        {
+            self.step_status = "Planning...".to_string();
+        }
         Ok((trimmed.to_string(), TriggerSource::TextUi))
     }
 
     /// Updates live HUD step status and chat from background `AgentProgressEvent` notifications.
+    /// Drops stale events when `epoch` is superseded (e.g. after `GlobalInterrupt` or `ClearHistory`).
+    pub fn apply_multistep_progress_for_epoch(&mut self, epoch: u64, event: &AgentProgressEvent) {
+        if !self.is_run_epoch_current(epoch) || self.engine.is_interrupted() {
+            return;
+        }
+        self.apply_multistep_progress(event);
+    }
+
+    /// Updates live HUD step status and chat from background `AgentProgressEvent` notifications.
     pub fn apply_multistep_progress(&mut self, event: &AgentProgressEvent) {
+        if self.engine.is_interrupted() {
+            return;
+        }
         match event {
             AgentProgressEvent::StepStarted {
                 step,
                 max_steps,
                 window_title,
             } => {
-                self.step_status = if window_title.is_empty() {
+                let safe_title = self.redact_text(window_title);
+                self.step_status = if safe_title.is_empty() {
                     format!("Step {step}/{max_steps}: observing screen...")
                 } else {
-                    format!("Step {step}/{max_steps}: {window_title}")
+                    format!("Step {step}/{max_steps}: {safe_title}")
                 };
             }
             AgentProgressEvent::VisionCaptured {
@@ -440,10 +492,14 @@ impl UiController {
                 self.sync_annotations_to_ink(anns);
             }
             AgentProgressEvent::Paused { reason, step } => {
-                self.step_status = format!("Paused at step {step}: {reason}");
+                let safe_reason = self.redact_text(reason);
+                self.step_status = format!("Paused at step {step}: {safe_reason}");
             }
             AgentProgressEvent::NeedsConfirmation(_) => {
                 self.step_status = "Waiting for confirmation...".to_string();
+                if self.panel_mode == HudPanelMode::CollapsedPill {
+                    self.panel_mode = HudPanelMode::ExpandedDrawer;
+                }
             }
             AgentProgressEvent::Completed { steps_executed, .. } => {
                 self.step_status = if *steps_executed > 0 {
@@ -453,7 +509,8 @@ impl UiController {
                 };
             }
             AgentProgressEvent::Failed { reason } => {
-                self.step_status = format!("Failed: {reason}");
+                let safe_reason = self.redact_text(reason);
+                self.step_status = format!("Failed: {safe_reason}");
             }
         }
     }
@@ -466,6 +523,21 @@ impl UiController {
 
     /// Finalizes a background multi-step execution result and returns the redacted reply
     /// text to speak via TTS *after* releasing the `UiController` lock.
+    /// Epoch-gated finalization: drops stale results/TTS if `GlobalInterrupt` or `ClearHistory`
+    /// bumped `run_epoch` while the worker was in flight.
+    pub fn finish_multistep_result_for_epoch(
+        &mut self,
+        epoch: u64,
+        result: Result<HudSnapshot, CoreError>,
+        speak_reply: bool,
+        now_utc_secs: u64,
+    ) -> Option<String> {
+        if !self.is_run_epoch_current(epoch) || self.engine.is_interrupted() {
+            return None;
+        }
+        self.finish_multistep_result(result, speak_reply, now_utc_secs)
+    }
+
     pub fn finish_multistep_result(
         &mut self,
         result: Result<HudSnapshot, CoreError>,
@@ -474,6 +546,11 @@ impl UiController {
     ) -> Option<String> {
         match result {
             Ok(snap) => {
+                if snap.pending_confirmation.is_some()
+                    && self.panel_mode == HudPanelMode::CollapsedPill
+                {
+                    self.panel_mode = HudPanelMode::ExpandedDrawer;
+                }
                 let to_speak = if speak_reply && !snap.last_reply.is_empty() {
                     Some(self.engine.privacy_shield().redact_text(&snap.last_reply))
                 } else {
@@ -536,18 +613,29 @@ impl UiController {
     }
 
     fn sync_annotations_to_ink(&self, anns: &[GuideAnnotation]) {
-        if anns.is_empty() {
-            let _ = self.ink_overlay.clear();
+        if anns.is_empty() || self.engine.is_interrupted() {
+            if let Err(err) = self.ink_overlay.clear() {
+                self.diagnostics.emit(
+                    DiagLevel::Warn,
+                    "pony-vesper-ui",
+                    &format!("ink_overlay.clear failed: {err}"),
+                );
+            }
             return;
         }
         let cmds: Vec<InkCommand> = anns
             .iter()
             .map(|a| {
-                let (kind, color_rgb) = match a.kind {
+                let (kind, default_rgb) = match a.kind {
                     AnnotationKind::HighlightBox => (InkShapeKind::HighlightRect, 0x3b82f6),
                     AnnotationKind::Circle => (InkShapeKind::Circle, 0x10b981),
                     AnnotationKind::Arrow => (InkShapeKind::Arrow, 0xf59e0b),
                     AnnotationKind::Label => (InkShapeKind::HighlightRect, 0x8b5cf6),
+                };
+                let color_rgb = if a.color_hex != 0 {
+                    a.color_hex
+                } else {
+                    default_rgb
                 };
                 InkCommand {
                     kind,
@@ -556,11 +644,17 @@ impl UiController {
                     width: a.width,
                     height: a.height,
                     color_rgb,
-                    label: a.label.clone(),
+                    label: self.redact_text(&a.label),
                 }
             })
             .collect();
-        let _ = self.ink_overlay.set_shapes(&cmds);
+        if let Err(err) = self.ink_overlay.set_shapes(&cmds) {
+            self.diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-ui",
+                &format!("ink_overlay.set_shapes failed: {err}"),
+            );
+        }
     }
 
     /// Polls OS global hotkeys (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`) and
@@ -677,9 +771,11 @@ impl UiController {
                 }
             }
             HudCommand::GlobalInterrupt => {
+                self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.engine.global_kill_switch();
                 self.tts.stop();
                 self.overlay_canvas.clear();
+                self.demo_annotations.clear();
                 let _ = self.ink_overlay.clear();
                 self.step_status = "Stopped".to_string();
                 self.push_chat(ChatRole::System, "Interrupted.");
@@ -694,6 +790,7 @@ impl UiController {
                 self.refresh(now_utc_secs)
             }
             HudCommand::ClearHistory => {
+                self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.chat_history.clear();
                 self.refresh(now_utc_secs)
             }
@@ -750,6 +847,7 @@ impl UiController {
             }
             HudCommand::ClearAnnotations => {
                 self.engine.clear_annotations();
+                self.demo_annotations.clear();
                 let _ = self.ink_overlay.clear();
                 self.refresh(now_utc_secs)
             }
@@ -783,7 +881,8 @@ impl UiController {
                     label: "Demo Guide Highlight ($0 local)".into(),
                     color_hex: 0x3b82f6,
                 };
-                self.sync_annotations_to_ink(&[demo_ann]);
+                self.demo_annotations = vec![demo_ann.clone()];
+                self.sync_annotations_to_ink(&self.demo_annotations);
                 self.step_status = "Demo complete ($0 local — InkOverlay active)".to_string();
                 self.push_chat(
                     ChatRole::Assistant,
@@ -821,6 +920,7 @@ impl UiController {
                     .update_config(draft.wake_word.trim().to_string(), draft.sleep_timeout_secs);
                 self.settings = validated_vm;
                 self.settings_open = false;
+                self.panel_mode = HudPanelMode::ExpandedDrawer;
 
                 if let Some(ref cb) = self.on_settings_saved {
                     cb(&draft);
@@ -924,7 +1024,11 @@ impl UiController {
             step_status: self.step_status.clone(),
             has_paused_goal: self.engine.has_paused_goal(),
             is_running_goal: self.engine.is_running_goal(),
-            active_annotations: self.engine.active_annotations(),
+            active_annotations: {
+                let mut anns = self.engine.active_annotations();
+                anns.extend(self.demo_annotations.iter().cloned());
+                anns
+            },
             panel_mode: self.panel_mode,
             dock_position: self.dock_position,
             onboarding_step: self.onboarding_step,

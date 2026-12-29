@@ -176,7 +176,7 @@ pub struct PonyVesperHudView {
     chat_input: String,
     settings_form: SettingsForm,
     ui_worker_busy: Arc<AtomicBool>,
-    last_panel_mode: HudPanelMode,
+    last_window_size: (u32, u32),
 }
 
 impl Focusable for PonyVesperHudView {
@@ -243,10 +243,19 @@ impl PonyVesperHudView {
                             Some(pony_vesper_platform::TrayMenuAction::Quit)
                         ) {
                             should_quit = true;
+                            return;
                         }
                         if let Ok(vm) = ctrl.refresh(now) {
                             if vm != view.snapshot {
+                                let entered_settings = view.snapshot.panel_mode
+                                    != HudPanelMode::Settings
+                                    && vm.panel_mode == HudPanelMode::Settings;
                                 view.snapshot = vm;
+                                if entered_settings {
+                                    view.settings_form =
+                                        SettingsForm::from_view_model(&view.snapshot.settings);
+                                    view.active_field = ActiveField::SettingsEndpoint;
+                                }
                                 cx.notify();
                             }
                         }
@@ -263,6 +272,11 @@ impl PonyVesperHudView {
         })
         .detach();
 
+        let ui_worker_busy = controller
+            .lock()
+            .map(|c| c.worker_busy_arc())
+            .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
+
         Self {
             controller,
             focus_handle: cx.focus_handle(),
@@ -271,8 +285,8 @@ impl PonyVesperHudView {
             active_field: ActiveField::ChatInput,
             chat_input: String::new(),
             settings_form,
-            ui_worker_busy: Arc::new(AtomicBool::new(false)),
-            last_panel_mode: HudPanelMode::CollapsedPill,
+            ui_worker_busy,
+            last_window_size: (560, 72),
         }
     }
 
@@ -316,7 +330,15 @@ impl PonyVesperHudView {
     }
 
     fn spawn_async_resume(&mut self, cx: &mut Context<Self>) {
-        if self.ui_worker_busy.swap(true, Ordering::AcqRel) {
+        let prepared = self
+            .controller
+            .lock()
+            .ok()
+            .map(|c| (c.engine_arc(), c.tts_arc()));
+        let Some((engine, tts)) = prepared else {
+            return;
+        };
+        if engine.is_running_goal() || self.ui_worker_busy.swap(true, Ordering::AcqRel) {
             return;
         }
         struct UiBusyGuard(Arc<AtomicBool>);
@@ -327,29 +349,32 @@ impl PonyVesperHudView {
         }
         let guard = UiBusyGuard(Arc::clone(&self.ui_worker_busy));
         let ctrl_bg = Arc::clone(&self.controller);
-        let prepared = ctrl_bg.lock().ok().map(|c| (c.engine_arc(), c.tts_arc()));
-        if let Some((engine, tts)) = prepared {
-            let spawn_res = std::thread::Builder::new()
-                .name("vesper-ui-resume".into())
-                .spawn(move || {
-                    let _guard = guard;
-                    let ctrl_prog = Arc::clone(&ctrl_bg);
-                    let res = engine.resume_paused_goal(now_utc_secs(), move |ev| {
-                        if let Ok(mut c) = ctrl_prog.lock() {
-                            c.apply_multistep_progress(&ev);
-                        }
-                    });
-                    let speak_opt = ctrl_bg
-                        .lock()
-                        .ok()
-                        .and_then(|mut c| c.finish_multistep_result(res, false, now_utc_secs()));
+        let run_epoch = ctrl_bg.lock().map(|c| c.begin_run_epoch()).unwrap_or(0);
+        let spawn_res = std::thread::Builder::new()
+            .name("vesper-ui-resume".into())
+            .spawn(move || {
+                let ctrl_prog = Arc::clone(&ctrl_bg);
+                let res = engine.resume_paused_goal(now_utc_secs(), move |ev| {
+                    if let Ok(mut c) = ctrl_prog.lock() {
+                        c.apply_multistep_progress_for_epoch(run_epoch, &ev);
+                    }
+                });
+                let speak_opt = ctrl_bg.lock().ok().and_then(|mut c| {
+                    c.finish_multistep_result_for_epoch(run_epoch, res, false, now_utc_secs())
+                });
+                drop(guard);
+                let still_current = ctrl_bg
+                    .lock()
+                    .map(|c| c.is_run_epoch_current(run_epoch))
+                    .unwrap_or(false);
+                if still_current {
                     if let Some(reply) = speak_opt {
                         let _ = tts.speak(&reply);
                     }
-                });
-            if spawn_res.is_err() {
-                self.last_error_redacted = Some("Failed to spawn resume worker".into());
-            }
+                }
+            });
+        if spawn_res.is_err() {
+            self.last_error_redacted = Some("Failed to spawn resume worker".into());
         }
         cx.notify();
     }
@@ -360,17 +385,25 @@ impl PonyVesperHudView {
             return;
         }
         self.chat_input.clear();
+        self.submit_chat_text(text, cx);
+    }
+
+    fn submit_chat_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
 
         let now = now_utc_secs();
         let prepared = self.controller.lock().ok().and_then(|mut ctrl| {
             let engine = ctrl.engine_arc();
             let tts = ctrl.tts_arc();
-            ctrl.prepare_text_command(&text)
+            ctrl.prepare_text_command(trimmed)
                 .ok()
-                .map(|cmd| (engine, tts, cmd))
+                .map(|(cmd, source)| (engine, tts, cmd, source))
         });
 
-        let Some((engine, tts, cmd)) = prepared else {
+        let Some((engine, tts, cmd, source)) = prepared else {
             return;
         };
 
@@ -379,7 +412,7 @@ impl PonyVesperHudView {
             return;
         }
 
-        if self.ui_worker_busy.swap(true, Ordering::AcqRel) {
+        if engine.is_running_goal() || self.ui_worker_busy.swap(true, Ordering::AcqRel) {
             engine.steer_active_goal(&cmd);
             cx.notify();
             return;
@@ -393,29 +426,35 @@ impl PonyVesperHudView {
         }
         let guard = UiBusyGuard(Arc::clone(&self.ui_worker_busy));
         let ctrl_bg = Arc::clone(&self.controller);
+        let run_epoch = ctrl_bg.lock().map(|c| c.begin_run_epoch()).unwrap_or(0);
         let spawn_res = std::thread::Builder::new()
             .name("vesper-ui-agent".into())
             .spawn(move || {
-                let _guard = guard;
                 let ctrl_prog = Arc::clone(&ctrl_bg);
                 let res = engine.run_multistep_goal(
                     &cmd,
-                    pony_vesper_safety::TriggerSource::TextUi,
+                    source,
                     now,
                     pony_vesper_core::DEFAULT_MAX_MULTISTEP_TURNS,
                     50_000,
                     move |ev| {
                         if let Ok(mut c) = ctrl_prog.lock() {
-                            c.apply_multistep_progress(&ev);
+                            c.apply_multistep_progress_for_epoch(run_epoch, &ev);
                         }
                     },
                 );
-                let speak_opt = ctrl_bg
+                let speak_opt = ctrl_bg.lock().ok().and_then(|mut c| {
+                    c.finish_multistep_result_for_epoch(run_epoch, res, false, now_utc_secs())
+                });
+                drop(guard);
+                let still_current = ctrl_bg
                     .lock()
-                    .ok()
-                    .and_then(|mut c| c.finish_multistep_result(res, false, now_utc_secs()));
-                if let Some(reply) = speak_opt {
-                    let _ = tts.speak(&reply);
+                    .map(|c| c.is_run_epoch_current(run_epoch))
+                    .unwrap_or(false);
+                if still_current {
+                    if let Some(reply) = speak_opt {
+                        let _ = tts.speak(&reply);
+                    }
                 }
             });
         if spawn_res.is_err() {
@@ -1068,7 +1107,7 @@ impl PonyVesperHudView {
             .hover(|s| s.bg(rgb(0x243047)).border_color(rgb(BORDER_FOCUS)))
             .child(label)
             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                let _ = this.dispatch(HudCommand::SubmitText(prompt.to_string()), cx);
+                this.submit_chat_text(prompt.to_string(), cx);
             }))
     }
 
@@ -1100,9 +1139,31 @@ impl PonyVesperHudView {
                     .rounded(px(10.0))
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Ready to assist on your desktop"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Ready to assist on your desktop"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-open-onboarding-empty")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .bg(rgb(0x16382b))
+                                    .border_1()
+                                    .border_color(rgb(ACCENT_GREEN))
+                                    .rounded(px(99.0))
+                                    .text_color(rgb(0xa7f3d0))
+                                    .cursor_pointer()
+                                    .child("Quick Tour / $0 Demo")
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        let _ = this.dispatch(HudCommand::OpenOnboarding, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1703,17 +1764,25 @@ impl PonyVesperHudView {
 
 impl Render for PonyVesperHudView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Dynamically resize floating window when switching between CollapsedPill, Drawer, and Settings.
-        if self.snapshot.panel_mode != self.last_panel_mode {
-            self.last_panel_mode = self.snapshot.panel_mode;
-            let target_size = match self.snapshot.panel_mode {
-                HudPanelMode::CollapsedPill => gpui::size(px(560.0), px(72.0)),
-                HudPanelMode::ExpandedDrawer => gpui::size(px(580.0), px(460.0)),
-                HudPanelMode::Settings | HudPanelMode::Onboarding => {
-                    gpui::size(px(620.0), px(560.0))
-                }
-            };
-            window.resize(target_size);
+        // Defer floating window resize out of Render::render when panel mode or banner height changes.
+        let extra_banner_h: u32 = if self.snapshot.pending_confirmation.is_some() {
+            96
+        } else if self.last_error_redacted.is_some() {
+            52
+        } else {
+            0
+        };
+        let target_wh = match self.snapshot.panel_mode {
+            HudPanelMode::CollapsedPill => (560u32, 72u32 + extra_banner_h),
+            HudPanelMode::ExpandedDrawer => (580u32, 460u32),
+            HudPanelMode::Settings | HudPanelMode::Onboarding => (620u32, 560u32),
+        };
+        if target_wh != self.last_window_size {
+            self.last_window_size = target_wh;
+            let target_size = gpui::size(px(target_wh.0 as f32), px(target_wh.1 as f32));
+            window.defer(cx, move |window, _cx| {
+                window.resize(target_size);
+            });
         }
 
         let mut root = div()
@@ -1761,15 +1830,16 @@ impl Render for PonyVesperHudView {
             );
         }
 
-        // Draining countdown bar for any pending High-Risk OOB confirmation (visible even when collapsed!)
+        // Draining countdown bar for any pending High-Risk OOB confirmation (with direct Approve/Reject).
         if let Some(ref card) = self.snapshot.pending_confirmation {
             let ratio = if card.total_ttl_secs > 0 {
-                (card.expires_in_secs.min(card.total_ttl_secs) as f32)
-                    / (card.total_ttl_secs as f32)
+                ((card.expires_in_secs.min(card.total_ttl_secs) as f32)
+                    / (card.total_ttl_secs as f32))
+                    .clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let bar_width = (ratio * 500.0).clamp(0.0, 500.0);
+            let token_id = card.token_id.clone();
             root = root.child(
                 div()
                     .flex()
@@ -1781,19 +1851,73 @@ impl Render for PonyVesperHudView {
                     .border_1()
                     .border_color(rgb(ACCENT_AMBER))
                     .rounded(px(10.0))
-                    .child(div().text_color(rgb(0xfde68a)).child(format!(
-                        "Confirm ({}s): {}",
-                        card.expires_in_secs, card.summary_redacted
-                    )))
                     .child(
                         div()
-                            .w(px(500.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(rgb(0xfde68a))
+                                    .child(format!(
+                                        "Confirm ({}s): {}",
+                                        card.expires_in_secs, card.summary_redacted
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("btn-banner-approve")
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .bg(rgb(0x166534))
+                                            .rounded(px(6.0))
+                                            .text_color(rgb(0xdcfce7))
+                                            .cursor_pointer()
+                                            .child("Approve")
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                let _ = this.dispatch(
+                                                    HudCommand::ApproveConfirmation(
+                                                        token_id.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-banner-reject")
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .bg(rgb(0x7f1d1d))
+                                            .rounded(px(6.0))
+                                            .text_color(rgb(0xfee2e2))
+                                            .cursor_pointer()
+                                            .child("Reject")
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                let _ = this
+                                                    .dispatch(HudCommand::RejectConfirmation, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
                             .h(px(4.0))
                             .bg(rgb(0x451a03))
                             .rounded(px(99.0))
                             .child(
                                 div()
-                                    .w(px(bar_width))
+                                    .w(gpui::relative(ratio))
                                     .h(px(4.0))
                                     .bg(rgb(ACCENT_AMBER))
                                     .rounded(px(99.0)),

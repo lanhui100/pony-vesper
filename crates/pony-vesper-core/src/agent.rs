@@ -437,6 +437,13 @@ impl AgentEngine {
         self.active_run.load(Ordering::Acquire)
     }
 
+    pub fn is_interrupted(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| matches!(g.state, AgentState::Interrupted))
+            .unwrap_or(false)
+    }
+
     /// Checks whether `command_text` is an urgent stop/cancel fast-path command.
     pub fn is_urgent_stop_command(&self, command_text: &str) -> bool {
         self.inner
@@ -862,6 +869,16 @@ impl AgentEngine {
 
             {
                 let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                if matches!(inner.state, AgentState::Interrupted)
+                    || self.platform.current_generation() != gen_before_plan
+                {
+                    if !matches!(inner.state, AgentState::Interrupted) {
+                        if let Ok(next) = transition(&inner.state, AgentEvent::GlobalKillSwitch) {
+                            inner.state = next;
+                        }
+                    }
+                    return Err(CoreError::InterruptedDuringPlanning);
+                }
                 inner.last_reply = safe_reply.clone();
                 if !annotations.is_empty() {
                     inner.active_annotations = annotations.clone();
@@ -880,6 +897,11 @@ impl AgentEngine {
 
             if actions.is_empty() {
                 let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                if matches!(inner.state, AgentState::Interrupted)
+                    || self.platform.current_generation() != gen_before_plan
+                {
+                    return Err(CoreError::InterruptedDuringPlanning);
+                }
                 inner.state = transition(&inner.state, AgentEvent::ResetToIdle)?;
                 drop(inner);
                 on_progress(AgentProgressEvent::Completed {

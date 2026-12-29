@@ -40,11 +40,19 @@ pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
 }
 
 /// Converts an `0xRRGGBB` RGB value into a Win32 GDI `COLORREF` (`0x00BBGGRR`).
+/// Chroma key (`COLORREF` BGR) reserved for `LWA_COLORKEY` transparency in `Win32InkOverlay`.
+pub const INK_CHROMA_KEY_BGR: u32 = 0x0001_0001;
+
 pub fn ink_color_bgr(rgb: u32) -> u32 {
     let r = (rgb >> 16) & 0xFF;
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
-    (b << 16) | (g << 8) | r
+    let bgr = (b << 16) | (g << 8) | r;
+    if bgr == INK_CHROMA_KEY_BGR {
+        0x0002_0202
+    } else {
+        bgr
+    }
 }
 
 /// Clamps a desktop-space ink rectangle `(x, y, w, h)` into virtual-screen local coordinates
@@ -385,6 +393,10 @@ mod win32_impl {
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     }
 
+    const WM_NULL: u32 = 0x0000;
+    const WM_CANCELMODE: u32 = 0x001F;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+
     static TRAY_ACTION_QUEUE: std::sync::Mutex<
         Option<
             std::sync::Arc<
@@ -418,11 +430,11 @@ mod win32_impl {
                 } else if l_param == WM_RBUTTONUP || l_param == WM_CONTEXTMENU {
                     let hmenu = CreatePopupMenu();
                     if !hmenu.is_null() {
-                        let s_hud: Vec<u16> = "Show / Hide HUD ".encode_utf16().collect();
-                        let s_mute: Vec<u16> = "Mute / Unmute Voice ".encode_utf16().collect();
-                        let s_set: Vec<u16> = "Settings... ".encode_utf16().collect();
-                        let s_stop: Vec<u16> = "Emergency Stop ".encode_utf16().collect();
-                        let s_quit: Vec<u16> = "Quit Pony-Vesper ".encode_utf16().collect();
+                        let s_hud: Vec<u16> = "Show / Hide HUD\0".encode_utf16().collect();
+                        let s_mute: Vec<u16> = "Mute / Unmute Voice\0".encode_utf16().collect();
+                        let s_set: Vec<u16> = "Settings...\0".encode_utf16().collect();
+                        let s_stop: Vec<u16> = "Emergency Stop\0".encode_utf16().collect();
+                        let s_quit: Vec<u16> = "Quit Pony-Vesper\0".encode_utf16().collect();
                         let _ = AppendMenuW(
                             hmenu,
                             MF_STRING,
@@ -458,6 +470,7 @@ mod win32_impl {
                             hwnd,
                             null(),
                         ) as u32;
+                        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
                         let _ = DestroyMenu(hmenu);
                         match cmd {
                             MENU_ID_TOGGLE_HUD => {
@@ -519,7 +532,7 @@ mod win32_impl {
             let handle = thread::Builder::new()
                 .name("vesper-win32-tray".to_string())
                 .spawn(move || {
-                    let class_name: Vec<u16> = "PonyVesperTrayWindow ".encode_utf16().collect();
+                    let class_name: Vec<u16> = "PonyVesperTrayWindow\0".encode_utf16().collect();
                     let wc = WndClassW {
                         style: 0,
                         lpfn_wnd_proc: tray_wnd_proc,
@@ -660,8 +673,9 @@ mod win32_impl {
         fn drop(&mut self) {
             let raw = self.hwnd.swap(0, Ordering::SeqCst);
             if raw != 0 {
-                // SAFETY: Posts WM_CLOSE to cleanly exit the tray message loop.
+                // SAFETY: Cancels any open TrackPopupMenu modal loop, then posts WM_CLOSE.
                 unsafe {
+                    let _ = PostMessageW(raw as Hwnd, WM_CANCELMODE, 0, 0);
                     let _ = PostMessageW(raw as Hwnd, WM_CLOSE, 0, 0);
                 }
             }
@@ -669,7 +683,11 @@ mod win32_impl {
                 let _ = handle.join();
             }
             if let Ok(mut g) = TRAY_ACTION_QUEUE.lock() {
-                *g = None;
+                if g.as_ref()
+                    .is_some_and(|arc| std::sync::Arc::ptr_eq(arc, &self.actions))
+                {
+                    *g = None;
+                }
             }
         }
     }
@@ -684,7 +702,8 @@ mod win32_impl {
     const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
 
     const LWA_COLORKEY: u32 = 0x0000_0001;
-    const INK_COLOR_KEY: u32 = 0x0001_0001; // near-black chroma key
+    const INK_COLOR_KEY: u32 = super::INK_CHROMA_KEY_BGR; // near-black chroma key
+    const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
     const SM_XVIRTUALSCREEN: i32 = 76;
     const SM_YVIRTUALSCREEN: i32 = 77;
     const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -809,10 +828,7 @@ mod win32_impl {
 
     struct InkSharedState {
         shapes: std::sync::Mutex<Vec<crate::driver::InkCommand>>,
-        vx: i32,
-        vy: i32,
-        vw: i32,
-        vh: i32,
+        bounds: std::sync::Mutex<(i32, i32, i32, i32)>,
     }
 
     static ACTIVE_INK_STATE: std::sync::Mutex<Option<std::sync::Arc<InkSharedState>>> =
@@ -829,6 +845,20 @@ mod win32_impl {
                 let _ = InvalidateRect(hwnd, null(), 1);
                 0
             }
+            WM_DISPLAYCHANGE => {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                if let Some(st) = ACTIVE_INK_STATE.lock().ok().and_then(|g| g.clone()) {
+                    if let Ok(mut b) = st.bounds.lock() {
+                        *b = (vx, vy, vw, vh);
+                    }
+                }
+                let _ = SetWindowPos(hwnd, null_mut(), vx, vy, vw, vh, SWP_NOZORDER_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, null(), 1);
+                0
+            }
             WM_PAINT => {
                 let mut ps: PaintStruct = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -841,12 +871,14 @@ mod win32_impl {
                     let state_opt = ACTIVE_INK_STATE.lock().ok().and_then(|g| g.clone());
                     if let Some(st) = state_opt {
                         let shapes = st.shapes.lock().map(|g| g.clone()).unwrap_or_default();
+                        let (vx, vy, vw, vh) =
+                            st.bounds.lock().map(|g| *g).unwrap_or((0, 0, 1920, 1080));
                         let null_brush = GetStockObject(NULL_BRUSH);
                         let old_brush = SelectObject(hdc, null_brush);
                         let _ = SetBkMode(hdc, TRANSPARENT_BK);
                         for cmd in &shapes {
                             let Some((l, t, r, b)) = super::clamp_ink_rect(
-                                cmd.x, cmd.y, cmd.width, cmd.height, st.vx, st.vy, st.vw, st.vh,
+                                cmd.x, cmd.y, cmd.width, cmd.height, vx, vy, vw, vh,
                             ) else {
                                 continue;
                             };
@@ -874,7 +906,8 @@ mod win32_impl {
                             }
                             if !cmd.label.is_empty() {
                                 let _ = SetTextColor(hdc, bgr);
-                                let utf16: Vec<u16> = cmd.label.encode_utf16().collect();
+                                let safe_label: String = cmd.label.chars().take(80).collect();
+                                let utf16: Vec<u16> = safe_label.encode_utf16().collect();
                                 let mut rc = Rect {
                                     left: l,
                                     top: (t - 20).max(0),
@@ -929,10 +962,7 @@ mod win32_impl {
             };
             let state = std::sync::Arc::new(InkSharedState {
                 shapes: std::sync::Mutex::new(Vec::new()),
-                vx,
-                vy,
-                vw,
-                vh,
+                bounds: std::sync::Mutex::new((vx, vy, vw, vh)),
             });
             if let Ok(mut g) = ACTIVE_INK_STATE.lock() {
                 *g = Some(std::sync::Arc::clone(&state));
@@ -941,7 +971,7 @@ mod win32_impl {
             let handle = thread::Builder::new()
                 .name("vesper-win32-ink".to_string())
                 .spawn(move || {
-                    let class_name: Vec<u16> = "PonyVesperInkOverlay ".encode_utf16().collect();
+                    let class_name: Vec<u16> = "PonyVesperInkOverlay\0".encode_utf16().collect();
                     let wc = WndClassW {
                         style: 0,
                         lpfn_wnd_proc: ink_wnd_proc,
@@ -980,8 +1010,17 @@ mod win32_impl {
                             let _ = ready_tx.send(0);
                             return;
                         }
-                        let _ = SetLayeredWindowAttributes(hwnd, INK_COLOR_KEY, 0, LWA_COLORKEY);
-                        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                        let layered_ok =
+                            SetLayeredWindowAttributes(hwnd, INK_COLOR_KEY, 0, LWA_COLORKEY) != 0;
+                        let affinity_ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                            != 0
+                            || SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != 0;
+                        if !layered_ok || !affinity_ok {
+                            // Fail closed: never show an overlay that could self-capture or occlude the desktop.
+                            let _ = DestroyWindow(hwnd);
+                            let _ = ready_tx.send(0);
+                            return;
+                        }
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = ready_tx.send(hwnd as usize);
 
@@ -1054,7 +1093,11 @@ mod win32_impl {
                 let _ = handle.join();
             }
             if let Ok(mut g) = ACTIVE_INK_STATE.lock() {
-                *g = None;
+                if g.as_ref()
+                    .is_some_and(|arc| std::sync::Arc::ptr_eq(arc, &self.state))
+                {
+                    *g = None;
+                }
             }
         }
     }
@@ -1092,6 +1135,8 @@ mod tests {
     #[test]
     fn ink_color_and_rect_clamping_handle_multi_monitor_and_oob() {
         assert_eq!(ink_color_bgr(0x3b82f6), 0x00f6823b);
+        // Chroma key RGB(1, 0, 1) -> BGR 0x0001_0001 must be remapped so shapes never punch out transparently.
+        assert_ne!(ink_color_bgr(0x010001), INK_CHROMA_KEY_BGR);
         assert_eq!(
             clamp_ink_rect(-100, 50, 200, 100, -1920, 0, 3840, 1080),
             Some((1820, 50, 2020, 150))

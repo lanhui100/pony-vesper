@@ -686,4 +686,136 @@ mod tests {
         assert_eq!(vm.panel_mode, HudPanelMode::Settings);
         assert!(vm.hud_visible);
     }
+
+    #[test]
+    fn phase2_audit_regressions_epoch_redaction_demo_and_apply_settings() {
+        use crate::HudPanelMode;
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("p2-audit", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse::default()));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new(String::new()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let ink = Arc::new(pony_vesper_platform::MockInkOverlay::default());
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_ink_overlay(ink);
+
+        // 1) RunDemoTask exposes active_annotations so Clear Ink works, and ClearAnnotations clears it.
+        let vm_demo = ctrl
+            .handle_command(HudCommand::RunDemoTask, 2_009)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm_demo.active_annotations.len(), 1);
+        let vm_cleared = ctrl
+            .handle_command(HudCommand::ClearAnnotations, 2_010)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_cleared.active_annotations.is_empty());
+
+        // 2) Stale worker progress after GlobalInterrupt is dropped by run_epoch.
+        let epoch = ctrl.begin_run_epoch();
+        let _ = ctrl
+            .handle_command(HudCommand::GlobalInterrupt, 2_011)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        ctrl.apply_multistep_progress_for_epoch(
+            epoch,
+            &pony_vesper_core::AgentProgressEvent::StepStarted {
+                step: 1,
+                max_steps: 4,
+                window_title: "Inbox Bearer sk-secret1234567890".into(),
+            },
+        );
+        assert_eq!(
+            ctrl.refresh(2_012)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .step_status,
+            "Stopped"
+        );
+
+        // 3) Active epoch progress redacts secrets in window_title and auto-expands on NeedsConfirmation.
+        let _ = ctrl.handle_command(HudCommand::SubmitText("scroll down".into()), 2_014);
+        let active_epoch = ctrl.begin_run_epoch();
+        ctrl.apply_multistep_progress_for_epoch(
+            active_epoch,
+            &pony_vesper_core::AgentProgressEvent::StepStarted {
+                step: 1,
+                max_steps: 3,
+                window_title: "Mail api_key=sk-live-secret99999".into(),
+            },
+        );
+        let vm_redacted = ctrl.refresh(2_015).unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(!vm_redacted.step_status.contains("sk-live-secret99999"));
+
+        let _ = ctrl
+            .handle_command(HudCommand::FinishOnboarding, 2_016)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(
+            ctrl.refresh(2_016)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .panel_mode,
+            HudPanelMode::CollapsedPill
+        );
+        let tok = pony_vesper_safety::ConfirmationToken {
+            token_id: "tok-99".into(),
+            summary: "Confirm action".into(),
+            expires_at_secs: 2_046,
+        };
+        ctrl.apply_multistep_progress_for_epoch(
+            active_epoch,
+            &pony_vesper_core::AgentProgressEvent::NeedsConfirmation(tok),
+        );
+        assert_eq!(
+            ctrl.refresh(2_017)
+                .unwrap_or_else(|e| panic!("err: {e}"))
+                .panel_mode,
+            HudPanelMode::ExpandedDrawer
+        );
+
+        // 4) ApplySettings restores panel_mode out of Settings to ExpandedDrawer.
+        let _ = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_018)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        let sv = ctrl.settings_view().clone();
+        let draft = SettingsDraft {
+            endpoint_url: sv.endpoint_url,
+            model: sv.model,
+            zero_data_retention: sv.zero_data_retention,
+            daily_budget_micros: sv.daily_budget_micros,
+            wake_word: sv.wake_word,
+            sleep_timeout_secs: sv.sleep_timeout_secs,
+        };
+        let vm_saved = ctrl
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft,
+                    new_api_key: None,
+                },
+                2_019,
+            )
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert_eq!(vm_saved.panel_mode, HudPanelMode::ExpandedDrawer);
+        assert!(!vm_saved.settings_open);
+    }
 }

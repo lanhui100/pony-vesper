@@ -415,7 +415,10 @@ fn spawn_voice_capture_worker(
             );
             let mut frame = vec![0i16; CAPTURE_FRAME_SAMPLES];
 
-            let worker_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_busy = controller
+                .lock()
+                .map(|c| c.worker_busy_arc())
+                .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
             while !shutdown.is_cancelled() {
                 let is_muted = controller
                     .lock()
@@ -466,11 +469,17 @@ fn spawn_voice_capture_worker(
                             // Urgent "stop"/"cancel" must ALWAYS trigger kill-switch immediately,
                             // never be swallowed into `steering_queue` while a goal is running.
                             if engine.is_urgent_stop_command(&cmd) {
-                                engine.global_kill_switch();
                                 if let Ok(mut c) = controller.lock() {
-                                    let _ = c.refresh(now_utc_secs());
+                                    let _ = c.handle_command(
+                                        pony_vesper_ui::HudCommand::GlobalInterrupt,
+                                        now_utc_secs(),
+                                    );
+                                } else {
+                                    engine.global_kill_switch();
                                 }
-                            } else if worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            } else if engine.is_running_goal()
+                                || worker_busy.swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
                                 engine.steer_active_goal(&cmd);
                             } else {
                                 struct BusyGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -481,11 +490,12 @@ fn spawn_voice_capture_worker(
                                 }
                                 let guard = BusyGuard(Arc::clone(&worker_busy));
                                 let ctrl_bg = Arc::clone(&controller);
+                                let run_epoch =
+                                    ctrl_bg.lock().map(|c| c.begin_run_epoch()).unwrap_or(0);
                                 let diag_bg = Arc::clone(&diagnostics);
                                 let spawn_res = std::thread::Builder::new()
                                     .name("vesper-voice-agent".into())
                                     .spawn(move || {
-                                        let _guard = guard;
                                         let ctrl_prog = Arc::clone(&ctrl_bg);
                                         let res = engine.run_multistep_goal(
                                             &cmd,
@@ -495,21 +505,35 @@ fn spawn_voice_capture_worker(
                                             50_000,
                                             move |ev| {
                                                 if let Ok(mut c) = ctrl_prog.lock() {
-                                                    c.apply_multistep_progress(&ev);
+                                                    c.apply_multistep_progress_for_epoch(
+                                                        run_epoch, &ev,
+                                                    );
                                                 }
                                             },
                                         );
                                         let speak_opt = ctrl_bg.lock().ok().and_then(|mut c| {
-                                            c.finish_multistep_result(res, true, now_utc_secs())
+                                            c.finish_multistep_result_for_epoch(
+                                                run_epoch,
+                                                res,
+                                                true,
+                                                now_utc_secs(),
+                                            )
                                         });
-                                        // Speak via TTS outside the `UiController` mutex lock.
-                                        if let Some(reply) = speak_opt {
-                                            if let Err(err) = tts.speak(&reply) {
-                                                diag_bg.emit(
-                                                    DiagLevel::Warn,
-                                                    "pony-vesper-ui",
-                                                    &format!("TTS speak failed: {err}"),
-                                                );
+                                        // Release busy guard BEFORE blocking TTS playback so new commands aren't misrouted.
+                                        drop(guard);
+                                        let still_current = ctrl_bg
+                                            .lock()
+                                            .map(|c| c.is_run_epoch_current(run_epoch))
+                                            .unwrap_or(false);
+                                        if still_current {
+                                            if let Some(reply) = speak_opt {
+                                                if let Err(err) = tts.speak(&reply) {
+                                                    diag_bg.emit(
+                                                        DiagLevel::Warn,
+                                                        "pony-vesper-ui",
+                                                        &format!("TTS speak failed: {err}"),
+                                                    );
+                                                }
                                             }
                                         }
                                     });
