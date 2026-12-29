@@ -52,3 +52,12 @@ jobs:
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
       - name: Check GPUI 0.3.0 + OS native features on pony-vesper-cli
         run: cargo check -p pony-vesper-cli --features gpui-native,os-native
+
+  governance:
+    name: ponygo governance gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run governance gates (ADR / archive / residue)
+        run: bash .meta/gates/ci-verify.sh
