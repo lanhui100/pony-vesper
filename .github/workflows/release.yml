@@ -90,26 +90,23 @@ jobs:
         run: |
           set -euo pipefail
           tag="${PONY_RELEASE_TAG}"
-          resp="$(mktemp)"
-          gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" 2>/dev/null | tr -d '\r' > "$resp" || true
-          status="$(awk 'NR == 1 { print $2 }' "$resp")"
-          body="$(sed '1,/^$/d' "$resp")"
-          case "$status" in
-            404) echo "no existing release for $tag" ;;
-            200)
-              draft="$(printf '%s' "$body" | jq -r '.draft')"
-              if [ "$draft" != "true" ]; then
-                echo "::error::release $tag 已公开（draft=$draft）；拒绝覆盖已发布版本"
-                exit 1
-              fi
-              echo "draft release for $tag may be reused"
-              ;;
-            *)
-              echo "::error::unexpected GitHub API status '${status:-none}'"
-              cat "$resp" || true
+          # /releases/tags/{tag} 对 draft 返回 404，必须用列表接口判断存在性。
+          rows="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"${tag}\") | [.draft, .id] | @tsv")"
+          count="$(printf '%s' "$rows" | grep -c . || true)"
+          if [ "$count" -eq 0 ]; then
+            echo "no existing release for $tag"
+          elif [ "$count" -ne 1 ]; then
+            echo "::error::expected at most 1 release for $tag, found $count"
+            exit 1
+          else
+            draft="$(printf '%s' "$rows" | cut -f1)"
+            if [ "$draft" != "true" ]; then
+              echo "::error::release $tag 已公开（draft=$draft）；拒绝覆盖已发布版本"
               exit 1
-              ;;
-          esac
+            fi
+            echo "draft release for $tag may be reused"
+          fi
 
       - name: Assert target version advances over latest release
         env:
@@ -300,7 +297,13 @@ jobs:
           set -euo pipefail
           repo="${GITHUB_REPOSITORY}"
           tag="${PONY_RELEASE_TAG}"
-          id="$(gh api "repos/${repo}/releases/tags/${tag}" --jq '.id')"
+          # draft release 在 /releases/tags/{tag} 上是 404，改从列表接口按 tag 定位。
+          id="$(gh api "repos/${repo}/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"${tag}\") | select(.draft == true) | .id" | head -n 1)"
+          if [ -z "$id" ]; then
+            echo "::error::no draft release found for ${tag}"
+            exit 1
+          fi
           draft="$(gh api "repos/${repo}/releases/${id}" --jq '.draft')"
           if [ "$draft" != "true" ]; then
             echo "::error::release ${id} (${tag}) is not a draft; refusing to publish"
