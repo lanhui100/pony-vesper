@@ -55,6 +55,7 @@ fn resolve_api_key_for(kind: LlmProviderKind) -> String {
     SecretKeyId::LlmApiKey(kind)
         .env_var_name()
         .ok()
+        .as_deref()
         .and_then(read_non_empty_env)
         .or_else(|| read_non_empty_env("PONY_VESPER_API_KEY"))
         .unwrap_or_default()
