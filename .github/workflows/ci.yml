@@ -84,8 +84,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
-      - name: Check GPUI 0.3.0 + OS native features on pony-vesper-cli
-        run: cargo check -p pony-vesper-cli --features gpui-native,os-native,http-llm --locked
+      - name: Check GPUI 0.3.0 + OS native + TinyASR features on pony-vesper-cli
+        run: cargo check -p pony-vesper-cli --features gpui-native,os-native,http-llm,tinyasr --locked
 
   lint-workflows-and-scripts:
     name: Workflow & gate script lint

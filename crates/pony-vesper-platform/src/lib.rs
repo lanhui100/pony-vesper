@@ -1,15 +1,48 @@
 #![cfg_attr(not(feature = "os-native"), forbid(unsafe_code))]
 
+pub(crate) mod audio_capture;
 pub(crate) mod driver;
 pub(crate) mod mock;
 pub(crate) mod native;
+pub(crate) mod native_driver;
+pub(crate) mod win32_hooks;
+pub(crate) mod win32_overlay_tray;
+pub(crate) mod win32_uia;
 
+#[cfg(feature = "os-native")]
+pub use audio_capture::NativeAudioInput;
+pub use audio_capture::{
+    bytes_le_to_pcm16, mmresult_description, CAPTURE_FRAME_SAMPLES, CAPTURE_SAMPLE_RATE_HZ,
+    WINMM_RING_BUFFERS,
+};
 pub use driver::{
     CaptureHideGuard, ExecutionReceipt, InputGuard, ObservedInputEvent, OverlayWindowExt,
     PlatformDriver, PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,
 };
 pub use mock::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter};
 pub use native::{detect_os_backend_from, overlay_policy_for, NativeOverlayPolicy, OsBackendKind};
+#[cfg(feature = "os-native")]
+pub use native_driver::NativePlatformDriver;
+pub use native_driver::{
+    clamp_scroll_notches, clip_screen_rect_to_buffer, compute_ui_state_hash,
+    compute_ui_state_hash_with_focus, decode_uncompressed_bmp_rgba, is_uwp_aumid, key_name_to_vk,
+    key_name_to_vk_spec, normalize_abs_coord, normalize_virtual_desktop_coord,
+    plan_type_text_segments, uwp_launch_arg, validate_exec_token, TypeTextSegment, Win32KeySpec,
+    MAX_SCROLL_NOTCHES, SAFE_CHILD_ENV_ALLOWLIST, TYPE_TEXT_MAX_UTF16_CHUNK,
+};
+#[cfg(all(feature = "os-native", target_os = "windows"))]
+pub use win32_hooks::Win32InputMonitor;
+pub use win32_hooks::{
+    is_double_escape, is_human_mouse_override, GlobalHotkeyEvent, DOUBLE_ESCAPE_WINDOW_MS,
+    HUMAN_MOUSE_OVERRIDE_DISTANCE_PX, SYNTHETIC_MOUSE_GRACE_MS,
+};
+pub use win32_overlay_tray::{encode_utf16_fixed, tray_tooltip_for_status};
+#[cfg(all(feature = "os-native", target_os = "windows"))]
+pub use win32_overlay_tray::{Win32OverlayWindow, Win32TrayAdapter};
+pub use win32_uia::{
+    extract_url_domain, is_browser_address_bar, is_browser_process_path, uia_control_type_name,
+    FocusedUiInfo, REDACTED_PASSWORD_LABEL,
+};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]

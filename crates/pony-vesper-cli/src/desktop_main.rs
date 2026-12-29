@@ -9,9 +9,16 @@ use pony_vesper_cli::{
     now_utc_secs, run_hud, AppConfig,
 };
 use pony_vesper_core::{LlmProviderKind, SecretKeyId};
-use pony_vesper_platform::detect_os_backend_from;
+use pony_vesper_platform::{detect_os_backend_from, SAFE_CHILD_ENV_ALLOWLIST};
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, PrivacyShield, Redacted, ShutdownToken};
-use std::{fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
+use pony_vesper_voice::{discover_tinyasr_in_dir, TinyAsrConfig};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 /// Redacting diagnostics sink that appends to a temp log file so fatal startup or window-open
 /// errors remain observable under Windows `windows_subsystem = "windows"` without panicking.
@@ -51,6 +58,16 @@ fn read_non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn collect_safe_child_env() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for &key in SAFE_CHILD_ENV_ALLOWLIST {
+        if let Some(val) = read_non_empty_env(key) {
+            env.push((key.to_string(), val));
+        }
+    }
+    env
+}
+
 fn resolve_api_key_for(kind: LlmProviderKind) -> String {
     SecretKeyId::LlmApiKey(kind)
         .env_var_name()
@@ -59,6 +76,30 @@ fn resolve_api_key_for(kind: LlmProviderKind) -> String {
         .and_then(read_non_empty_env)
         .or_else(|| read_non_empty_env("PONY_VESPER_API_KEY"))
         .unwrap_or_default()
+}
+
+fn resolve_tinyasr_models_dir(config_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = read_non_empty_env("PONY_VESPER_TINYASR_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    config_path.and_then(Path::parent).map(|p| p.join("models"))
+}
+
+fn resolve_tinyasr_config(
+    models_dir: Option<&Path>,
+    language: Option<String>,
+) -> Option<TinyAsrConfig> {
+    if let (Some(asr_model_path), Some(vad_model_path)) = (
+        read_non_empty_env("PONY_VESPER_TINYASR_MODEL"),
+        read_non_empty_env("PONY_VESPER_TINYASR_VAD"),
+    ) {
+        return Some(TinyAsrConfig {
+            asr_model_path: PathBuf::from(asr_model_path),
+            vad_model_path: PathBuf::from(vad_model_path),
+            language,
+        });
+    }
+    discover_tinyasr_in_dir(models_dir?, language)
 }
 
 fn main() -> ExitCode {
@@ -78,12 +119,20 @@ fn main() -> ExitCode {
         read_non_empty_env("HOME").as_deref(),
     );
 
+    let tinyasr_language = read_non_empty_env("PONY_VESPER_TINYASR_LANG");
+    let tinyasr_models_dir = resolve_tinyasr_models_dir(config_path.as_deref());
+    let tinyasr = resolve_tinyasr_config(tinyasr_models_dir.as_deref(), tinyasr_language.clone());
+
     let mut cfg = AppConfig {
         session_id: format!("pony-vesper-desktop-pid-{}", std::process::id()),
         has_interactive_ui: true,
         os_backend: detect_os_backend_from(wl.as_deref(), x11.as_deref()),
         diagnostics: sink.clone(),
         config_path: config_path.clone(),
+        safe_child_env: collect_safe_child_env(),
+        tinyasr,
+        tinyasr_models_dir,
+        tinyasr_language,
         ..AppConfig::default()
     };
 

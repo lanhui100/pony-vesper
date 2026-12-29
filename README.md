@@ -31,7 +31,7 @@ pony-vesper-safety
 
 ## Toolchain Requirements (MSRV)
 - **Offline Pure-`std` Workspace (`default` features)**: `rustc >= 1.91` (zero external crates, zero GPU required).
-- **Desktop Native HUD (`gpui-native,os-native`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.
+- **Desktop Native HUD (`gpui-native,os-native,tinyasr`)**: `rustc >= 1.95` (required by GPUI `=0.3.0` transitive dependency `oo7@0.7.3`) plus desktop display/GPU libraries.
 
 ## Quick Start
 
@@ -61,11 +61,13 @@ Example MCP client configuration (Claude Desktop / Cursor):
 }
 ```
 
-### 3. Build Native Desktop App with GPUI `=0.3.0` (`rustc >= 1.95`)
+### 3. Build Native Desktop App with GPUI `=0.3.0` + Local TinyASR (`rustc >= 1.95`)
 ```bash
-cargo build --release -p pony-vesper-cli --features gpui-native,os-native,http-llm
+cargo build --release -p pony-vesper-cli --features gpui-native,os-native,http-llm,tinyasr
 ./target/release/pony-vesper-desktop
 ```
 - `pony-vesper-desktop` (`windows_subsystem = "windows"` on Windows release builds) opens the normal GPUI desktop window without spawning a console window.
 - `pony-vesper` remains the console CLI/MCP binary (`--hud`, `--mcp`, `--check-update`, `--version`).
 - Non-secret desktop settings (endpoint, model, ZDR toggle, daily budget, wake word, sleep timeout) persist to `%APPDATA%\pony-vesper\settings.json` (Windows) or `$XDG_CONFIG_HOME/pony-vesper/settings.json` / `$HOME/.config/pony-vesper/settings.json` (Unix); API keys stay in memory/env and are never written to disk.
+- Under `--features os-native`, `pony-vesper` uses `NativePlatformDriver` (on Windows: Per-Monitor V2 DPI, virtual-desktop `SendInput`/`BitBlt` with pre+post `EnumWindows` privacy masking, DWM bounds, pure-Rust COM `IUIAutomation` password/URL detection, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` human-override & global hotkeys, plus native `Win32OverlayWindow`/`Win32TrayAdapter`; `osascript`/`screencapture` on macOS; `xdotool` on Linux), `NativeTtsEngine` (persistent `CREATE_NO_WINDOW` SAPI5 async worker on Windows, `say` on macOS, `espeak-ng`/`espeak`/`spd-say` on Linux via stdin), and `NativeAudioInput` (6-slot `CALLBACK_EVENT` WinMM ring buffer on Windows, `arecord`/`rec` on Unix).
+- Under `--features tinyasr`, local CPU-only INT4 streaming ASR uses **Telegram TinyASR** (aligned with `pony-speak`'s pinned `TelegramMessenger/TinyASR` packs and `silero_vad.onnx.gz`). On first launch, `pony-vesper-desktop` automatically downloads and SHA-256-verifies the selected language pack + `silero_vad.onnx.gz` (`huggingface.co` primary, `hf-mirror.com` fallback) into `%APPDATA%\pony-vesper\models` (or `$XDG_CONFIG_HOME/pony-vesper/models`). Override via `PONY_VESPER_TINYASR_DIR`, `PONY_VESPER_TINYASR_MODEL` + `PONY_VESPER_TINYASR_VAD`, or `PONY_VESPER_TINYASR_LANG`.

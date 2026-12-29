@@ -10,6 +10,7 @@
 
 pub mod config_store;
 pub mod http_llm;
+pub mod tinyasr_download;
 
 #[cfg(feature = "self-update")]
 pub mod self_update;
@@ -24,15 +25,23 @@ use pony_vesper_core::{AgentEngine, CostError, CostGuard, LlmProviderKind, Provi
 #[cfg(not(feature = "http-llm"))]
 use pony_vesper_core::{LlmPlanResponse, MockLlmTransport};
 use pony_vesper_mcp::McpServer;
-use pony_vesper_platform::{
-    overlay_policy_for, MockOverlayWindow, MockPlatformDriver, MockTrayAdapter, OsBackendKind,
-};
+#[cfg(not(feature = "os-native"))]
+use pony_vesper_platform::MockPlatformDriver;
+#[cfg(feature = "os-native")]
+use pony_vesper_platform::NativePlatformDriver;
+use pony_vesper_platform::{overlay_policy_for, OsBackendKind, PlatformDriver};
+#[cfg(not(all(feature = "os-native", target_os = "windows")))]
+use pony_vesper_platform::{MockOverlayWindow, MockTrayAdapter};
 use pony_vesper_safety::{
     DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, PrivacyShield, Redacted, SafetyGate,
     ShutdownToken,
 };
 use pony_vesper_ui::{HudViewModel, UiController, UiError};
-use pony_vesper_voice::{MockTts, VoiceConfig, VoiceController};
+#[cfg(not(feature = "os-native"))]
+use pony_vesper_voice::MockTts;
+#[cfg(feature = "os-native")]
+use pony_vesper_voice::NativeTtsEngine;
+use pony_vesper_voice::{TinyAsrConfig, TtsEngine, VoiceConfig, VoiceController};
 
 pub const DEFAULT_DAILY_BUDGET_MICROS: u64 = 5_000_000; // $5.00/day
 pub const DEFAULT_CONFIRMATION_TTL_SECS: u64 = 30;
@@ -49,6 +58,14 @@ pub struct AppConfig {
     pub diagnostics: Arc<dyn DiagnosticsSink>,
     /// Optional path for persisting non-secret `SettingsDraft` values (never API keys).
     pub config_path: Option<PathBuf>,
+    /// Pre-filtered non-secret environment variables safe to forward to OS child processes.
+    pub safe_child_env: Vec<(String, String)>,
+    /// Optional explicit local TinyASR model/VAD paths for CPU-only offline microphone transcription.
+    pub tinyasr: Option<TinyAsrConfig>,
+    /// Optional models directory for automatic pinned-SHA256 TinyASR + Silero VAD download.
+    pub tinyasr_models_dir: Option<PathBuf>,
+    /// Optional preferred TinyASR language hint (e.g. `zh`, `en`, `ja`, `ko`, `yue`).
+    pub tinyasr_language: Option<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -62,6 +79,9 @@ impl fmt::Debug for AppConfig {
             .field("voice", &self.voice)
             .field("os_backend", &self.os_backend)
             .field("config_path", &self.config_path)
+            .field("tinyasr", &self.tinyasr)
+            .field("tinyasr_models_dir", &self.tinyasr_models_dir)
+            .field("tinyasr_language", &self.tinyasr_language)
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +106,10 @@ impl Default for AppConfig {
             os_backend: OsBackendKind::Headless,
             diagnostics: Arc::new(NoopDiagnosticsSink),
             config_path: None,
+            safe_child_env: Vec::new(),
+            tinyasr: None,
+            tinyasr_models_dir: None,
+            tinyasr_language: None,
         }
     }
 }
@@ -171,7 +195,16 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
         config.confirmation_ttl_secs,
     ));
     let privacy = Arc::new(PrivacyShield::default());
-    let platform = Arc::new(MockPlatformDriver::new());
+
+    #[cfg(feature = "os-native")]
+    let platform: Arc<dyn PlatformDriver> =
+        Arc::new(NativePlatformDriver::with_safe_env_and_privacy(
+            config.safe_child_env.clone(),
+            Arc::clone(&privacy),
+        ));
+    #[cfg(not(feature = "os-native"))]
+    let platform: Arc<dyn PlatformDriver> = Arc::new(MockPlatformDriver::new());
+
     let cost = Arc::new(
         CostGuard::new(config.daily_budget_micros, now_secs, None)?
             .with_diagnostics(config.diagnostics.clone()),
@@ -225,6 +258,10 @@ pub fn run_mcp<R: BufRead, W: Write>(
         os_backend: config.os_backend,
         diagnostics: config.diagnostics.clone(),
         config_path: None,
+        safe_child_env: config.safe_child_env.clone(),
+        tinyasr: None,
+        tinyasr_models_dir: None,
+        tinyasr_language: None,
     };
 
     let engine = build_engine(&mcp_cfg, now_secs())?;
@@ -240,12 +277,28 @@ pub fn run_mcp<R: BufRead, W: Write>(
 pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiController, AppError> {
     let engine = build_engine(config, now_secs)?;
     let voice = VoiceController::new(config.voice.clone());
-    let tts = Arc::new(MockTts::default());
-    let policy = overlay_policy_for(config.os_backend);
-    let overlay = Arc::new(MockOverlayWindow::new(
-        policy.supports_native_capture_exclusion,
+
+    #[cfg(feature = "os-native")]
+    let tts: Arc<dyn TtsEngine> = Arc::new(NativeTtsEngine::with_safe_env(
+        config.safe_child_env.clone(),
     ));
-    let tray = Arc::new(MockTrayAdapter::new(true));
+    #[cfg(not(feature = "os-native"))]
+    let tts: Arc<dyn TtsEngine> = Arc::new(MockTts::default());
+
+    let _policy = overlay_policy_for(config.os_backend);
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let overlay: Arc<dyn pony_vesper_platform::OverlayWindowExt> =
+        Arc::new(pony_vesper_platform::Win32OverlayWindow::unbound());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let overlay: Arc<dyn pony_vesper_platform::OverlayWindowExt> =
+        // Fail safe: without a bound native OS overlay handle, require CaptureHideGuard.
+        Arc::new(MockOverlayWindow::new(false));
+
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let tray: Arc<dyn pony_vesper_platform::TrayAdapter> =
+        Arc::new(pony_vesper_platform::Win32TrayAdapter::new());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let tray: Arc<dyn pony_vesper_platform::TrayAdapter> = Arc::new(MockTrayAdapter::new(true));
 
     let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
         .with_diagnostics(config.diagnostics.clone());
@@ -264,6 +317,146 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     Ok(controller)
 }
 
+#[cfg(all(feature = "gpui-native", feature = "os-native", feature = "tinyasr"))]
+fn spawn_voice_capture_worker(
+    controller: Arc<Mutex<UiController>>,
+    explicit_cfg: Option<TinyAsrConfig>,
+    models_dir: Option<PathBuf>,
+    language: Option<String>,
+    safe_env: Vec<(String, String)>,
+    diagnostics: Arc<dyn DiagnosticsSink>,
+    shutdown: ShutdownToken,
+) {
+    use pony_vesper_platform::{NativeAudioInput, CAPTURE_FRAME_SAMPLES};
+    use pony_vesper_voice::{
+        TinyAsrEngine, VadConfig, VoiceCaptureAccumulator, VoiceCaptureEvent, VoiceState,
+    };
+
+    let _ = std::thread::Builder::new()
+        .name("pony-vesper-mic".into())
+        .spawn(move || {
+            let set_status = |msg: &str| {
+                if let Ok(mut ctrl) = controller.lock() {
+                    ctrl.set_voice_status(msg);
+                }
+            };
+
+            let resolved_cfg = match explicit_cfg {
+                Some(cfg) => cfg,
+                None => {
+                    let Some(dir) = models_dir else {
+                        set_status("TinyASR not configured");
+                        return;
+                    };
+                    set_status("Checking TinyASR models...");
+                    match tinyasr_download::ensure_tinyasr_models(
+                        &dir,
+                        language.as_deref(),
+                        |status| {
+                            set_status(status);
+                        },
+                    ) {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            diagnostics.emit(
+                                DiagLevel::Warn,
+                                "pony-vesper-voice",
+                                &format!("TinyASR auto-download failed: {err}"),
+                            );
+                            set_status("TinyASR download failed");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            set_status("Loading TinyASR...");
+            let asr = match TinyAsrEngine::load(&resolved_cfg) {
+                Ok(engine) => {
+                    set_status("TinyASR Ready");
+                    engine
+                }
+                Err(err) => {
+                    diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-voice",
+                        &format!("TinyASR disabled: {err}"),
+                    );
+                    set_status("TinyASR load failed");
+                    return;
+                }
+            };
+
+            let mut mic = match NativeAudioInput::open_default(&safe_env) {
+                Ok(m) => m,
+                Err(err) => {
+                    diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-voice",
+                        &format!("microphone capture unavailable: {err}"),
+                    );
+                    return;
+                }
+            };
+
+            let mut acc = VoiceCaptureAccumulator::new(
+                VadConfig::default(),
+                CAPTURE_FRAME_SAMPLES,
+                25, // ~500 ms partial preview interval at 20 ms/frame
+            );
+            let mut frame = vec![0i16; CAPTURE_FRAME_SAMPLES];
+
+            while !shutdown.is_cancelled() {
+                let is_muted = controller
+                    .lock()
+                    .map(|c| c.voice_state() == VoiceState::Muted)
+                    .unwrap_or(true);
+                if is_muted {
+                    acc.reset();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+
+                let n = match mic.read_frame(&mut frame) {
+                    Ok(n) if n > 0 => n,
+                    Ok(_) => continue,
+                    Err(err) => {
+                        diagnostics.emit(
+                            DiagLevel::Warn,
+                            "pony-vesper-voice",
+                            &format!("microphone frame error: {err}"),
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                };
+
+                match acc.push_frame(&frame[..n], &asr) {
+                    Ok(Some(VoiceCaptureEvent::Partial(text))) => {
+                        if let Ok(mut ctrl) = controller.lock() {
+                            let _ = ctrl.on_voice_partial(&text, now_utc_secs());
+                        }
+                    }
+                    Ok(Some(VoiceCaptureEvent::Final(text))) => {
+                        if let Ok(mut ctrl) = controller.lock() {
+                            if let Err(err) = ctrl.on_voice_final(&text, now_utc_secs()) {
+                                ctrl.report_error("pony-vesper-voice", &err.to_string());
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        diagnostics.emit(
+                            DiagLevel::Warn,
+                            "pony-vesper-voice",
+                            &format!("TinyASR transcription error: {err}"),
+                        );
+                    }
+                }
+            }
+        });
+}
+
 /// Runs HUD mode: launches native GPUI `=0.3.0` window when `gpui-native` is enabled,
 /// or refreshes and returns the deterministic `HudViewModel` otherwise.
 /// Honors `shutdown` before launching any native event loop.
@@ -278,7 +471,20 @@ pub fn run_hud(
     #[cfg(feature = "gpui-native")]
     if !shutdown.is_cancelled() {
         let shared = Arc::new(std::sync::Mutex::new(controller));
+        #[cfg(all(feature = "os-native", feature = "tinyasr"))]
+        if config.tinyasr.is_some() || config.tinyasr_models_dir.is_some() {
+            spawn_voice_capture_worker(
+                Arc::clone(&shared),
+                config.tinyasr.clone(),
+                config.tinyasr_models_dir.clone(),
+                config.tinyasr_language.clone(),
+                config.safe_child_env.clone(),
+                config.diagnostics.clone(),
+                shutdown.clone(),
+            );
+        }
         pony_vesper_ui::gpui_app::run_gpui_hud(shared, shutdown.clone());
+        shutdown.cancel();
     }
 
     #[cfg(not(feature = "gpui-native"))]

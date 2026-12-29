@@ -158,8 +158,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary (GPUI HUD + HTTP LLM + self-update)
-        run: cargo build --release --locked -p pony-vesper-cli --features cli,gpui-native,os-native,self-update,http-llm
+      - name: Build release binary (GPUI HUD + OS native + HTTP LLM + TinyASR + self-update)
+        run: cargo build --release --locked -p pony-vesper-cli --features cli,gpui-native,os-native,self-update,http-llm,tinyasr
 
       - name: Smoke-test built binary version
         shell: pwsh

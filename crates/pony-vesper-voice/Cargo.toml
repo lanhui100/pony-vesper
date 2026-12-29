@@ -5,9 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Local CPU-only INT4 streaming ASR via Telegram TinyASR (.tzf / .tzf.gz + silero_vad.onnx).
+tinyasr = ["dep:tinyasr", "dep:flate2"]
+
 [dependencies]
 pony-vesper-safety.workspace = true
 pony-vesper-core.workspace = true
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "39021c5372df3d311c9968583c60331e03ab097b", optional = true }
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 pony-vesper-platform.workspace = true
