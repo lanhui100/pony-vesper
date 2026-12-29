@@ -38,6 +38,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Run Clippy with -D warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Optional self-update feature is built by the release pipeline; keep its
+      # lints honest here so it cannot rot between releases. Linux-only to avoid
+      # paying for the rustls/ureq build on every matrix leg.
+      - name: Run Clippy on self-update feature with -D warnings
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy -p pony-vesper-cli --features self-update --all-targets --locked -- -D warnings
       - name: Verify embeddable library build (--no-default-features)
         run: cargo check -p pony-vesper-cli --lib --no-default-features --locked
       - name: Smoke-test headless MCP stdio JSONL purity

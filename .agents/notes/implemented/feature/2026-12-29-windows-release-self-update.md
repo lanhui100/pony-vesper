@@ -9,7 +9,7 @@ Status: implemented
 ## Decision
 
 - 发版：`.github/workflows/release.yml`，`v*.*.*` tag 触发（可 dispatch 重放）。preflight 校验 tag 形状/在 main 上/版本三处一致（`scripts/check-version-sync.mjs --tag`）/MinIO secrets 存在/无已发布 release/版本严格递增。`windows-latest` 用 `--features gpui-native,os-native,self-update` 构建，冒烟 `--version`，打包 `pony-vesper_<ver>_x64.zip` + `.sha256` + `latest.json`，上传 draft。`publish` job 校验摘要、镜像 zip/清单到 MinIO `s3://pony-vesper/`（主，重试 5 次 + 回读校验），公开 draft 为 latest，再做 GitHub fallback 与镜像回读双重核验。
-- 客户端：`pony-vesper-core::update` 纯 std 逻辑——解析 `latest.json`（version/pub_date/platforms.windows-x86_64.{url,sha256,size}）、严格 X.Y.Z 比较（预发布 fail-closed）、端点顺序 `[MinIO, GitHub]` 镜像优先失败回退、拒绝非 https 与超 64 KiB 清单、产物 SHA-256 校验。CLI 新增 `--check-update`，网络传输在可选 feature `self-update`（`ureq` + rustls）里，输出单行 JSON；默认构建仍 100% pure std 零外部 crate。
+- 客户端：`pony-vesper-core::update` 纯 std 逻辑——解析 `latest.json`（version/pub_date/platforms.windows-x86_64.{url,sha256,size}）、严格 X.Y.Z 比较（预发布 fail-closed）、端点顺序 `[MinIO, GitHub]` 镜像优先失败回退、拒绝非 https 与超 64 KiB 清单、产物 SHA-256 校验。CLI 新增 `--check-update`，网络传输在可选 feature `self-update`（`ureq` + rustls）里，输出单行 JSON；默认构建仍 100% pure std 零外部 crate。CI 在 ubuntu 上单独对该 feature 跑 `cargo clippy -p pony-vesper-cli --features self-update --all-targets -D warnings`，防止可选代码在两次发版之间腐化。
 - `CURRENT_PLATFORM` 未发布平台（非 windows-x64）映射到不存在的键，fail-closed。
 
 ## Alternatives considered
