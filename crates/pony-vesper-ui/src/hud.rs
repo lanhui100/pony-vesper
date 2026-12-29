@@ -391,13 +391,18 @@ impl UiController {
         raw_partial: &str,
         now_utc_secs: u64,
     ) -> Result<HudViewModel, UiError> {
-        self.heard_line_redacted = self.redact_text(raw_partial.trim());
         let act = self.voice.on_partial_transcript(
             raw_partial,
             now_utc_secs,
             self.engine.privacy_shield(),
         );
         if let VoiceAction::PreviewOnly(preview) = act {
+            let clean: String = preview
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(72)
+                .collect();
+            self.heard_line_redacted = self.redact_text(clean.trim());
             let _ = self.engine.handle_partial_transcript(&preview);
         }
         self.refresh(now_utc_secs)
@@ -838,12 +843,15 @@ impl UiController {
                     self.voice.unmute();
                 } else {
                     self.voice.mute();
+                    self.heard_line_redacted.clear();
+                    self.mic_rms_percent = 0;
                 }
                 self.refresh(now_utc_secs)
             }
             HudCommand::ClearHistory => {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.chat_history.clear();
+                self.heard_line_redacted.clear();
                 self.refresh(now_utc_secs)
             }
             HudCommand::OpenSettings => {

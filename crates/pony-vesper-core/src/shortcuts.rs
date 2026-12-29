@@ -127,24 +127,23 @@ fn parse_shortcut_action(spec: &str) -> Option<Action> {
             delta_y: 0,
         });
     }
-    if let Some(rest) = spec
-        .strip_prefix("open_app ")
-        .or_else(|| spec.strip_prefix("open "))
-        .or_else(|| spec.strip_prefix("OPEN "))
-    {
-        let app_id = rest.trim();
-        if !app_id.is_empty() && app_id.len() <= 160 {
+    if let Some(prefix_len) = if lower.starts_with("open_app ") {
+        Some("open_app ".len())
+    } else if lower.starts_with("open ") {
+        Some("open ".len())
+    } else {
+        None
+    } {
+        let app_id = spec[prefix_len..].trim();
+        if is_valid_open_target(app_id) {
             return Some(Action::OpenApp {
                 app_id: app_id.to_string(),
             });
         }
         return None;
     }
-    if let Some(rest) = spec
-        .strip_prefix("type ")
-        .or_else(|| spec.strip_prefix("TYPE "))
-    {
-        let text = rest.trim();
+    if lower.starts_with("type ") {
+        let text = spec["type ".len()..].trim();
         if !text.is_empty() && text.len() <= 240 {
             return Some(Action::TypeText {
                 text: text.to_string(),
@@ -155,12 +154,46 @@ fn parse_shortcut_action(spec: &str) -> Option<Action> {
     None
 }
 
+/// Validates an `open` / `open_app` target:
+/// - Allows only `https://` or `http://` URLs with a non-empty host and no whitespace/control chars
+///   (blocks `file://`, `javascript:`, `ms-msdt:`, `search-ms:`, etc.).
+/// - Otherwise allows only clean app identifiers/basenames (no path separators, `:`, or leading `-`).
+pub fn is_valid_open_target(raw: &str) -> bool {
+    let target = raw.trim();
+    if target.is_empty() || target.len() > 160 || target.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if target.starts_with('-') {
+        return false;
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.contains("://") {
+        let rest = if let Some(r) = lower.strip_prefix("https://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("http://") {
+            r
+        } else {
+            return false;
+        };
+        if target.chars().any(|c| c.is_whitespace()) {
+            return false;
+        }
+        let host = rest.split('/').next().unwrap_or("");
+        return !host.is_empty() && !host.starts_with('.');
+    }
+    if target.contains(':') || target.contains('/') || target.contains('\\') {
+        return false;
+    }
+    true
+}
+
 fn normalize_mod_token(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" => "Ctrl".into(),
         "alt" | "option" => "Alt".into(),
         "shift" => "Shift".into(),
-        "win" | "meta" | "cmd" | "super" => "Meta".into(),
+        "cmd" | "command" => "Cmd".into(),
+        "win" | "meta" | "super" => "Meta".into(),
         other => other.to_string(),
     }
 }

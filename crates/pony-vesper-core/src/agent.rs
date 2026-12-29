@@ -460,8 +460,9 @@ impl AgentEngine {
         now_utc_secs: u64,
         ttl_secs: u64,
     ) {
+        let safe_label = self.privacy.redact_text(&label.into());
         self.watch_eye
-            .start(label, condition, now_utc_secs, ttl_secs);
+            .start(safe_label, condition, now_utc_secs, ttl_secs);
     }
 
     /// Cancels any active `WatchEye` monitor.
@@ -799,12 +800,18 @@ impl AgentEngine {
             };
             let vision_frame = match self.platform.capture_screenshot(&self.privacy, None) {
                 Ok(buf) => {
-                    let closeup_center = if is_deictic {
-                        Some(((buf.width / 2) as i32, (buf.height / 2) as i32))
+                    let encoded = if is_deictic {
+                        crate::vision::encode_closeup_for_llm(
+                            &buf,
+                            buf.width / 2,
+                            buf.height / 2,
+                            640,
+                            480,
+                        )
                     } else {
-                        None
+                        encode_screenshot_for_llm(&buf, res_mode, None)
                     };
-                    match encode_screenshot_for_llm(&buf, res_mode, closeup_center) {
+                    match encoded {
                         Ok(frame) => {
                             let changed = screen_changed(
                                 last_dhash,
@@ -1293,13 +1300,13 @@ impl AgentEngine {
     }
 
     pub fn global_kill_switch(&self) {
-        self.watch_eye.cancel();
         self.pause_requested.store(false, Ordering::SeqCst);
         let _ = self
             .platform
             .handle_observed_input(ObservedInputEvent::DoubleEscape { tag: None });
         let _ = self.platform.release_all_modifiers_and_buttons();
         let _ = self.gate.revoke_all_pending();
+        self.watch_eye.cancel();
         if let Ok(mut inner) = self.inner.lock() {
             inner.pending_confirmation = None;
             inner.partial_preview = None;

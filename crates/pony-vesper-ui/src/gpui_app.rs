@@ -237,10 +237,35 @@ impl PonyVesperHudView {
                 cx.background_executor()
                     .timer(Duration::from_millis(UI_POLL_INTERVAL_MS))
                     .await;
+                // Poll WatchEye strictly off the GPUI UI thread without holding controller lock.
+                let watch_engine = this
+                    .read_with(cx, |view, _| {
+                        view.controller
+                            .lock()
+                            .ok()
+                            .filter(|c| c.engine_arc().is_watching())
+                            .map(|c| c.engine_arc())
+                    })
+                    .ok()
+                    .flatten();
+                let watch_outcome = if let Some(eng) = watch_engine {
+                    let now_w = now_utc_secs();
+                    Some(
+                        cx.background_executor()
+                            .spawn(async move { eng.poll_watch(now_w) })
+                            .await,
+                    )
+                } else {
+                    None
+                };
+
                 let mut should_quit = false;
                 let updated = this.update(cx, |view, cx| {
                     if let Ok(mut ctrl) = view.controller.lock() {
                         let now = now_utc_secs();
+                        if let Some(outcome) = watch_outcome {
+                            ctrl.apply_watch_outcome(outcome);
+                        }
                         if matches!(
                             ctrl.poll_platform_events(now),
                             Some(pony_vesper_platform::TrayMenuAction::Quit)
@@ -250,10 +275,13 @@ impl PonyVesperHudView {
                         }
                         if let Some(watch_tts) = ctrl.take_pending_watch_tts() {
                             let tts = ctrl.tts_arc();
+                            let eng = ctrl.engine_arc();
                             let _ = std::thread::Builder::new()
                                 .name("vesper-watch-tts".into())
                                 .spawn(move || {
-                                    let _ = tts.speak(&watch_tts);
+                                    if !eng.is_interrupted() {
+                                        let _ = tts.speak(&watch_tts);
+                                    }
                                 });
                         }
                         if let Ok(vm) = ctrl.refresh(now) {
@@ -1571,7 +1599,7 @@ impl PonyVesperHudView {
                     )),
             );
 
-        let mut actions = div().flex().items_center().gap(px(6.0));
+        let mut actions = div().flex().items_center().flex_shrink_0().gap(px(6.0));
 
         if self.snapshot.is_running_goal {
             actions = actions
@@ -1826,8 +1854,18 @@ impl Render for PonyVesperHudView {
         } else {
             0
         };
+        let extra_pill_w: u32 = (if self.snapshot.is_running_goal {
+            110
+        } else {
+            0
+        }) + (if self.snapshot.is_watching { 76 } else { 0 })
+            + (if !self.snapshot.active_annotations.is_empty() {
+                80
+            } else {
+                0
+            });
         let target_wh = match self.snapshot.panel_mode {
-            HudPanelMode::CollapsedPill => (560u32, 72u32 + extra_banner_h),
+            HudPanelMode::CollapsedPill => (580u32 + extra_pill_w, 72u32 + extra_banner_h),
             HudPanelMode::ExpandedDrawer => (580u32, 460u32),
             HudPanelMode::Settings | HudPanelMode::Onboarding => (620u32, 560u32),
         };

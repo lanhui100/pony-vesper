@@ -884,5 +884,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("err: {e}"));
         assert!(!vm_cancelled.is_watching);
         assert!(ctrl.take_pending_watch_tts().is_none());
+
+        // 3) ToggleMute clears HeardLine and resets mic_rms_percent, and muted partials are ignored.
+        let vm_muted = ctrl
+            .handle_command(HudCommand::ToggleMute, 3_005)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_muted.voice_muted);
+        assert_eq!(vm_muted.mic_rms_percent, 0);
+        assert!(vm_muted.heard_line_redacted.is_empty());
+        let vm_after_muted_partial = ctrl
+            .on_voice_partial("ambient speech while muted", 3_006)
+            .unwrap_or_else(|e| panic!("err: {e}"));
+        assert!(vm_after_muted_partial.heard_line_redacted.is_empty());
     }
 }

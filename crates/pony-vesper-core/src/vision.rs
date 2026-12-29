@@ -69,13 +69,18 @@ pub struct EncodedVisionFrame {
     pub dhash: u64,
     pub png_bytes: usize,
     pub cursor_pos: Option<(i32, i32)>,
+    /// Physical desktop origin `(x0, y0)` of this frame (`(0, 0)` for full-screen, non-zero for `CloseUp` crops).
+    pub crop_origin: (u32, u32),
 }
 
 impl EncodedVisionFrame {
     /// Maps a point `(x, y)` in resized image space back to physical desktop pixel coordinates.
     pub fn map_point_to_desktop(&self, x: i32, y: i32) -> (i32, i32) {
         if self.width == 0 || self.height == 0 {
-            return (x, y);
+            return (
+                x.saturating_add(self.crop_origin.0 as i32),
+                y.saturating_add(self.crop_origin.1 as i32),
+            );
         }
         let clamped_x = x.clamp(0, self.width as i32) as i64;
         let clamped_y = y.clamp(0, self.height as i32) as i64;
@@ -84,8 +89,10 @@ impl EncodedVisionFrame {
         let orig_y = (clamped_y * i64::from(self.orig_height) + i64::from(self.height / 2))
             / i64::from(self.height);
         (
-            orig_x.clamp(0, i64::from(self.orig_width)) as i32,
-            orig_y.clamp(0, i64::from(self.orig_height)) as i32,
+            (orig_x.clamp(0, i64::from(self.orig_width)) as i32)
+                .saturating_add(self.crop_origin.0 as i32),
+            (orig_y.clamp(0, i64::from(self.orig_height)) as i32)
+                .saturating_add(self.crop_origin.1 as i32),
         )
     }
 
@@ -309,6 +316,7 @@ pub fn encode_screenshot_for_llm(
             dhash,
             png_bytes,
             cursor_pos,
+            crop_origin: (0, 0),
         });
     }
     let png_bytes = png.len();
@@ -322,7 +330,29 @@ pub fn encode_screenshot_for_llm(
         dhash,
         png_bytes,
         cursor_pos,
+        crop_origin: (0, 0),
     })
+}
+
+/// Crops a `CloseUp` region around `(center_x, center_y)` and encodes it at `ResolutionMode::Detail`
+/// while preserving `crop_origin` so `map_point_to_desktop` maps coordinates back to full desktop space.
+pub fn encode_closeup_for_llm(
+    buf: &ScreenshotBuffer,
+    center_x: u32,
+    center_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<EncodedVisionFrame, VisionError> {
+    let full_dhash = compute_frame_dhash(buf)?;
+    let (x0, y0, cropped) = crop_closeup_rgba(buf, center_x, center_y, crop_w, crop_h)?;
+    let local_cursor = Some((
+        center_x.saturating_sub(x0) as i32,
+        center_y.saturating_sub(y0) as i32,
+    ));
+    let mut frame = encode_screenshot_for_llm(&cropped, ResolutionMode::Detail, local_cursor)?;
+    frame.dhash = full_dhash;
+    frame.crop_origin = (x0, y0);
+    Ok(frame)
 }
 
 /// Standard RFC 4648 Base64 encoder (pure-`std`).
@@ -754,5 +784,27 @@ mod tests {
         let (x0, y0, crop) = crop_closeup_rgba(&buf, 95, 75, 40, 30).unwrap();
         assert_eq!((x0, y0), (60, 50));
         assert_eq!((crop.width, crop.height), (40, 30));
+    }
+    #[test]
+    fn encode_closeup_for_llm_crops_and_maps_desktop_coords() {
+        let mut rgba = vec![0u8; 100 * 100 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 64;
+            px[1] = 128;
+            px[2] = 192;
+            px[3] = 255;
+        }
+        let buf = ScreenshotBuffer {
+            width: 100,
+            height: 100,
+            rgba,
+            sensitive_regions: Vec::new(),
+        };
+        let encoded = encode_closeup_for_llm(&buf, 95, 95, 40, 40)
+            .unwrap_or_else(|e| panic!("encode closeup: {e}"));
+        assert_eq!(encoded.crop_origin, (60, 60));
+        assert_eq!(encoded.width, 40);
+        assert_eq!(encoded.height, 40);
+        assert_eq!(encoded.map_point_to_desktop(10, 15), (70, 75));
     }
 }

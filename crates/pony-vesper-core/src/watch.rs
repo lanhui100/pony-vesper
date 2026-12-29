@@ -4,6 +4,7 @@
 //! burning LLM tokens. Every poll routes through `PlatformDriver::read_ui_tree(privacy)` and
 //! `PrivacyShield::check_browser_domain_allowed(...)` BEFORE inspecting titles or capturing pixels.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use pony_vesper_platform::{PlatformDriver, PlatformError};
@@ -41,6 +42,7 @@ pub enum WatchPollOutcome {
 
 #[derive(Debug, Clone)]
 struct ActiveWatch {
+    epoch: u64,
     label: String,
     condition: WatchCondition,
     expires_at_secs: u64,
@@ -50,8 +52,12 @@ struct ActiveWatch {
 }
 
 /// Thread-safe (`Send + Sync`) local watcher for window/screen completion events.
+///
+/// Uses an atomic `epoch` so `cancel()` is 100% non-blocking (never stalls `global_kill_switch`)
+/// and blocking OS IPC (`read_ui_tree` / `capture_screenshot`) runs strictly without holding the lock.
 #[derive(Debug, Default)]
 pub struct WatchEye {
+    epoch: AtomicU64,
     active: Mutex<Option<ActiveWatch>>,
 }
 
@@ -69,8 +75,10 @@ impl WatchEye {
         ttl_secs: u64,
     ) {
         let ttl = ttl_secs.clamp(10, DEFAULT_WATCH_TTL_SECS * 2);
+        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if let Ok(mut guard) = self.active.lock() {
             *guard = Some(ActiveWatch {
+                epoch: new_epoch,
                 label: label.into(),
                 condition,
                 expires_at_secs: now_utc_secs.saturating_add(ttl),
@@ -81,46 +89,58 @@ impl WatchEye {
         }
     }
 
-    /// Cancels any active watch immediately (e.g. on `GlobalInterrupt`).
+    /// Cancels any active watch immediately without blocking on in-flight OS calls.
     pub fn cancel(&self) {
-        if let Ok(mut guard) = self.active.lock() {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.active.try_lock() {
             *guard = None;
         }
     }
 
-    /// Returns `true` if a watch is currently active.
+    /// Returns `true` if a watch is currently active for the current epoch.
     pub fn is_active(&self) -> bool {
-        self.active.lock().map(|g| g.is_some()).unwrap_or(false)
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        self.active
+            .lock()
+            .map(|g| g.as_ref().is_some_and(|w| w.epoch == cur_epoch))
+            .unwrap_or(false)
     }
 
     /// Polls the active watch once, enforcing rate-limiting, TTL, and fail-closed `PrivacyShield`.
+    /// All blocking OS IPC runs outside `self.active` lock and validates `epoch` before committing.
     pub fn poll_once(
         &self,
         platform: &dyn PlatformDriver,
         privacy: &PrivacyShield,
         now_utc_secs: u64,
     ) -> WatchPollOutcome {
-        let mut guard = match self.active.lock() {
-            Ok(g) => g,
-            Err(_) => return WatchPollOutcome::Idle,
-        };
-        let Some(watch) = guard.as_mut() else {
-            return WatchPollOutcome::Idle;
-        };
-
-        if now_utc_secs >= watch.expires_at_secs {
-            *guard = None;
-            return WatchPollOutcome::TimedOut;
-        }
-
-        if watch.last_poll_secs > 0
-            && now_utc_secs.saturating_sub(watch.last_poll_secs) < MIN_WATCH_POLL_INTERVAL_SECS
-        {
-            return WatchPollOutcome::Watching {
-                summary_redacted: privacy.redact_text(&watch.label),
+        let snap = {
+            let mut guard = match self.active.lock() {
+                Ok(g) => g,
+                Err(_) => return WatchPollOutcome::Idle,
             };
-        }
-        watch.last_poll_secs = now_utc_secs;
+            let cur_epoch = self.epoch.load(Ordering::Acquire);
+            let Some(watch) = guard.as_mut() else {
+                return WatchPollOutcome::Idle;
+            };
+            if watch.epoch != cur_epoch {
+                *guard = None;
+                return WatchPollOutcome::Idle;
+            }
+            if now_utc_secs >= watch.expires_at_secs {
+                *guard = None;
+                return WatchPollOutcome::TimedOut;
+            }
+            if watch.last_poll_secs > 0
+                && now_utc_secs.saturating_sub(watch.last_poll_secs) < MIN_WATCH_POLL_INTERVAL_SECS
+            {
+                return WatchPollOutcome::Watching {
+                    summary_redacted: privacy.redact_text(&watch.label),
+                };
+            }
+            watch.last_poll_secs = now_utc_secs;
+            watch.clone()
+        };
 
         // Fail-closed PrivacyShield check BEFORE inspecting window title or capturing pixels.
         let ui_tree = match platform.read_ui_tree(privacy) {
@@ -139,8 +159,20 @@ impl WatchEye {
             return WatchPollOutcome::PausedPrivacy;
         }
 
-        match watch.condition.clone() {
-            WatchCondition::TitleContains(needle) => {
+        // Discard result if cancelled or replaced while OS IPC was in flight.
+        if self.epoch.load(Ordering::Acquire) != snap.epoch {
+            return WatchPollOutcome::Idle;
+        }
+
+        enum EvalResult {
+            Triggered(String),
+            UpdateScreen { dhash: u64, streak: u8 },
+            PausedPrivacy,
+            Continue,
+        }
+
+        let eval = match snap.condition {
+            WatchCondition::TitleContains(ref needle) => {
                 let needle_lower = needle.to_ascii_lowercase();
                 if !needle_lower.is_empty()
                     && ui_tree
@@ -149,95 +181,112 @@ impl WatchEye {
                         .to_ascii_lowercase()
                         .contains(&needle_lower)
                 {
-                    let note = privacy.redact_text(&format!(
+                    EvalResult::Triggered(privacy.redact_text(&format!(
                         "Watch triggered ({}): window matched.",
-                        watch.label
-                    ));
-                    *guard = None;
-                    return WatchPollOutcome::Triggered {
-                        notification_redacted: note,
-                    };
+                        snap.label
+                    )))
+                } else {
+                    EvalResult::Continue
                 }
             }
-            WatchCondition::TitleChanged { baseline_title } => {
-                if ui_tree.context.window_title != baseline_title {
-                    let note = privacy.redact_text(&format!(
+            WatchCondition::TitleChanged { ref baseline_title } => {
+                if ui_tree.context.window_title != *baseline_title {
+                    EvalResult::Triggered(privacy.redact_text(&format!(
                         "Watch triggered ({}): active window updated.",
-                        watch.label
-                    ));
-                    *guard = None;
-                    return WatchPollOutcome::Triggered {
-                        notification_redacted: note,
-                    };
+                        snap.label
+                    )))
+                } else {
+                    EvalResult::Continue
                 }
             }
             WatchCondition::ScreenChanged { baseline_dhash } => {
                 match platform.capture_screenshot(privacy, None) {
-                    Ok(frame) => {
-                        let Ok(cur) = compute_frame_dhash(&frame) else {
-                            return WatchPollOutcome::Watching {
-                                summary_redacted: privacy.redact_text(&watch.label),
-                            };
-                        };
-                        if screen_changed(
-                            Some(baseline_dhash),
-                            cur,
-                            DEFAULT_SCREEN_CHANGE_THRESHOLD,
-                        ) {
-                            let note = privacy.redact_text(&format!(
+                    Ok(frame) => match compute_frame_dhash(&frame) {
+                        Ok(cur)
+                            if screen_changed(
+                                Some(baseline_dhash),
+                                cur,
+                                DEFAULT_SCREEN_CHANGE_THRESHOLD,
+                            ) =>
+                        {
+                            EvalResult::Triggered(privacy.redact_text(&format!(
                                 "Watch triggered ({}): screen changed.",
-                                watch.label
-                            ));
-                            *guard = None;
-                            return WatchPollOutcome::Triggered {
-                                notification_redacted: note,
-                            };
+                                snap.label
+                            )))
                         }
-                    }
-                    Err(PlatformError::PrivacyBlocked(_)) => {
-                        return WatchPollOutcome::PausedPrivacy;
-                    }
-                    Err(_) => {}
+                        _ => EvalResult::Continue,
+                    },
+                    Err(PlatformError::PrivacyBlocked(_)) => EvalResult::PausedPrivacy,
+                    Err(_) => EvalResult::Continue,
                 }
             }
             WatchCondition::ScreenStabilized {
                 stable_polls_required,
             } => match platform.capture_screenshot(privacy, None) {
-                Ok(frame) => {
-                    let Ok(cur) = compute_frame_dhash(&frame) else {
-                        return WatchPollOutcome::Watching {
-                            summary_redacted: privacy.redact_text(&watch.label),
-                        };
-                    };
-                    if let Some(prev) = watch.last_dhash {
-                        if !screen_changed(Some(prev), cur, DEFAULT_SCREEN_CHANGE_THRESHOLD) {
-                            watch.stable_streak = watch.stable_streak.saturating_add(1);
+                Ok(frame) => match compute_frame_dhash(&frame) {
+                    Ok(cur) => {
+                        let next_streak = if let Some(prev) = snap.last_dhash {
+                            if !screen_changed(Some(prev), cur, DEFAULT_SCREEN_CHANGE_THRESHOLD) {
+                                snap.stable_streak.saturating_add(1)
+                            } else {
+                                0
+                            }
                         } else {
-                            watch.stable_streak = 0;
+                            0
+                        };
+                        let required = stable_polls_required.max(1);
+                        if next_streak >= required {
+                            EvalResult::Triggered(privacy.redact_text(&format!(
+                                "Watch complete ({}): screen activity stabilized.",
+                                snap.label
+                            )))
+                        } else {
+                            EvalResult::UpdateScreen {
+                                dhash: cur,
+                                streak: next_streak,
+                            }
                         }
                     }
-                    watch.last_dhash = Some(cur);
-                    let required = stable_polls_required.max(1);
-                    if watch.stable_streak >= required {
-                        let note = privacy.redact_text(&format!(
-                            "Watch complete ({}): screen activity stabilized.",
-                            watch.label
-                        ));
-                        *guard = None;
-                        return WatchPollOutcome::Triggered {
-                            notification_redacted: note,
-                        };
-                    }
-                }
-                Err(PlatformError::PrivacyBlocked(_)) => {
-                    return WatchPollOutcome::PausedPrivacy;
-                }
-                Err(_) => {}
+                    Err(_) => EvalResult::Continue,
+                },
+                Err(PlatformError::PrivacyBlocked(_)) => EvalResult::PausedPrivacy,
+                Err(_) => EvalResult::Continue,
             },
+        };
+
+        // Re-acquire lock and verify epoch before committing state transitions.
+        let mut guard = match self.active.lock() {
+            Ok(g) => g,
+            Err(_) => return WatchPollOutcome::Idle,
+        };
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        if cur_epoch != snap.epoch || guard.as_ref().is_none_or(|w| w.epoch != snap.epoch) {
+            if guard.as_ref().is_some_and(|w| w.epoch != cur_epoch) {
+                *guard = None;
+            }
+            return WatchPollOutcome::Idle;
         }
 
-        WatchPollOutcome::Watching {
-            summary_redacted: privacy.redact_text(&watch.label),
+        match eval {
+            EvalResult::Triggered(notification_redacted) => {
+                *guard = None;
+                WatchPollOutcome::Triggered {
+                    notification_redacted,
+                }
+            }
+            EvalResult::UpdateScreen { dhash, streak } => {
+                if let Some(w) = guard.as_mut() {
+                    w.last_dhash = Some(dhash);
+                    w.stable_streak = streak;
+                }
+                WatchPollOutcome::Watching {
+                    summary_redacted: privacy.redact_text(&snap.label),
+                }
+            }
+            EvalResult::PausedPrivacy => WatchPollOutcome::PausedPrivacy,
+            EvalResult::Continue => WatchPollOutcome::Watching {
+                summary_redacted: privacy.redact_text(&snap.label),
+            },
         }
     }
 }

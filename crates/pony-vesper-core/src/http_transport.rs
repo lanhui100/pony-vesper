@@ -875,6 +875,7 @@ mod tests {
             dhash: 0,
             png_bytes: 0,
             cursor_pos: None,
+            crop_origin: (0, 0),
         };
         let raw = r#"```json
 {

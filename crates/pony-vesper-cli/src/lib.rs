@@ -239,8 +239,10 @@ pub fn build_engine(config: &AppConfig, now_secs: u64) -> Result<Arc<AgentEngine
     ));
     if let Some(cfg_path) = config.config_path.as_ref() {
         if let Some(parent) = cfg_path.parent() {
-            let shortcuts_path = parent.join("shortcuts.md");
-            load_optional_shortcuts_file(&shortcuts_path, &engine, &config.diagnostics);
+            if !parent.as_os_str().is_empty() {
+                let shortcuts_path = parent.join("shortcuts.md");
+                load_optional_shortcuts_file(&shortcuts_path, &engine, &config.diagnostics);
+            }
         }
     }
     Ok(engine)
@@ -278,7 +280,8 @@ pub fn run_mcp<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Safely loads an optional user `shortcuts.md` file (rejecting symlinks and files > 64 KiB).
+/// Safely loads an optional user `shortcuts.md` file using no-follow open flags,
+/// post-open `fstat` regular-file verification (no TOCTOU), and a 64 KiB read cap.
 fn load_optional_shortcuts_file(
     path: &std::path::Path,
     engine: &AgentEngine,
@@ -286,10 +289,10 @@ fn load_optional_shortcuts_file(
 ) {
     use std::io::Read;
     const MAX_SHORTCUTS_BYTES: u64 = 64 * 1024;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(pre_meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
         diagnostics.emit(
             DiagLevel::Warn,
             "pony-vesper-cli",
@@ -297,15 +300,83 @@ fn load_optional_shortcuts_file(
         );
         return;
     }
-    let Ok(file) = std::fs::File::open(path) else {
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let Ok(file) = opts.open(path) else {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: failed to open regular file safely",
+        );
         return;
     };
+    let Ok(fd_meta) = file.metadata() else {
+        return;
+    };
+    if fd_meta.file_type().is_symlink() || !fd_meta.file_type().is_file() {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: opened descriptor is not a regular file",
+        );
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-cli",
+                "ignoring shortcuts.md: file changed during open",
+            );
+            return;
+        }
+    }
+
     let mut buf = Vec::new();
     if file
         .take(MAX_SHORTCUTS_BYTES + 1)
         .read_to_end(&mut buf)
         .is_err()
     {
+        diagnostics.emit(
+            DiagLevel::Warn,
+            "pony-vesper-cli",
+            "ignoring shortcuts.md: failed to read file",
+        );
         return;
     }
     if buf.len() as u64 > MAX_SHORTCUTS_BYTES {
@@ -316,15 +387,24 @@ fn load_optional_shortcuts_file(
         );
         return;
     }
-    if let Ok(text) = String::from_utf8(buf) {
-        if let Ok(count) = engine.load_shortcuts_markdown(&text) {
-            if count > 0 {
-                diagnostics.emit(
-                    DiagLevel::Warn,
-                    "pony-vesper-cli",
-                    &format!("loaded {count} user shortcuts from shortcuts.md"),
-                );
+    match String::from_utf8(buf) {
+        Ok(text) => {
+            if let Ok(count) = engine.load_shortcuts_markdown(&text) {
+                if count > 0 {
+                    diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-cli",
+                        &format!("loaded {count} user shortcuts from shortcuts.md"),
+                    );
+                }
             }
+        }
+        Err(_) => {
+            diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-cli",
+                "ignoring shortcuts.md: file is not valid UTF-8",
+            );
         }
     }
 }
@@ -479,6 +559,7 @@ fn spawn_voice_capture_worker(
                 .map(|c| c.worker_busy_arc())
                 .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
             let mut rms_frame_tick: u8 = 0;
+            let mut last_rms_pct: u8 = 0;
             while !shutdown.is_cancelled() {
                 let is_muted = controller
                     .lock()
@@ -513,8 +594,12 @@ fn spawn_voice_capture_worker(
                 rms_frame_tick = rms_frame_tick.wrapping_add(1);
                 if rms_frame_tick % 4 == 0 {
                     let rms = compute_pcm16_rms_normalized(&frame[..n]);
-                    if let Ok(mut ctrl) = controller.lock() {
-                        ctrl.set_mic_rms_level(rms);
+                    let pct = (rms.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if pct != last_rms_pct {
+                        last_rms_pct = pct;
+                        if let Ok(mut ctrl) = controller.lock() {
+                            ctrl.set_mic_rms_level(rms);
+                        }
                     }
                 }
 
