@@ -16,10 +16,11 @@ pub use audio_capture::{
     WINMM_RING_BUFFERS,
 };
 pub use driver::{
-    CaptureHideGuard, ExecutionReceipt, InputGuard, ObservedInputEvent, OverlayWindowExt,
-    PlatformDriver, PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,
+    CaptureHideGuard, ExecutionReceipt, InkCommand, InkOverlayExt, InkShapeKind, InputGuard,
+    NoopInkOverlay, ObservedInputEvent, OverlayWindowExt, PlatformDriver, PlatformError,
+    TrayAdapter, TrayMenuAction, TrayStatus, UiNode, UiTreeSnapshot,
 };
-pub use mock::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter};
+pub use mock::{MockInkOverlay, MockOverlayWindow, MockPlatformDriver, MockTrayAdapter};
 pub use native::{detect_os_backend_from, overlay_policy_for, NativeOverlayPolicy, OsBackendKind};
 #[cfg(feature = "os-native")]
 pub use native_driver::NativePlatformDriver;
@@ -36,9 +37,11 @@ pub use win32_hooks::{
     is_double_escape, is_human_mouse_override, GlobalHotkeyEvent, DOUBLE_ESCAPE_WINDOW_MS,
     HUMAN_MOUSE_OVERRIDE_DISTANCE_PX, SYNTHETIC_MOUSE_GRACE_MS,
 };
-pub use win32_overlay_tray::{encode_utf16_fixed, tray_tooltip_for_status};
+pub use win32_overlay_tray::{
+    clamp_ink_rect, encode_utf16_fixed, ink_color_bgr, tray_tooltip_for_status,
+};
 #[cfg(all(feature = "os-native", target_os = "windows"))]
-pub use win32_overlay_tray::{Win32OverlayWindow, Win32TrayAdapter};
+pub use win32_overlay_tray::{Win32InkOverlay, Win32OverlayWindow, Win32TrayAdapter};
 pub use win32_uia::{
     extract_url_domain, is_browser_address_bar, is_browser_process_path, uia_control_type_name,
     FocusedUiInfo, REDACTED_PASSWORD_LABEL,

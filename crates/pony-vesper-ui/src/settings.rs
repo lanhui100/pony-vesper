@@ -592,4 +592,98 @@ mod tests {
         local_http.endpoint_url = "http://127.0.0.1:11434/v1/chat/completions".into();
         assert!(SettingsViewModel::from_masked(local_http, 0).is_ok());
     }
+
+    #[test]
+    fn phase2_status_pill_onboarding_ink_overlay_and_platform_event_polling() {
+        use crate::hud::{DockPosition, HudPanelMode, OnboardingStep};
+        use pony_vesper_platform::{GlobalHotkeyEvent, MockInkOverlay, TrayMenuAction};
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("phase2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform.clone(),
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let tray = Arc::new(MockTrayAdapter::new(true));
+        let ink = Arc::new(MockInkOverlay::default());
+        let mut ui = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            tray.clone(),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_ink_overlay(ink.clone());
+
+        // Default collapsed pill -> expand -> dock cycle
+        let vm = ui.refresh(1_000).unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::CollapsedPill);
+        assert_eq!(vm.dock_position, DockPosition::TopCenter);
+
+        let vm = ui
+            .handle_command(HudCommand::ToggleExpand, 1_001)
+            .unwrap_or_else(|e| panic!("expand: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::ExpandedDrawer);
+
+        let vm = ui
+            .handle_command(HudCommand::CycleDockPosition, 1_002)
+            .unwrap_or_else(|e| panic!("dock: {e}"));
+        assert_eq!(vm.dock_position, DockPosition::TopRight);
+
+        // 3-step onboarding + keyless $0 Try Demo -> populates InkOverlay
+        let vm = ui
+            .handle_command(HudCommand::OpenOnboarding, 1_003)
+            .unwrap_or_else(|e| panic!("onboard: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::Onboarding);
+        assert_eq!(vm.onboarding_step, OnboardingStep::Welcome);
+        let vm = ui
+            .handle_command(HudCommand::NextOnboardingStep, 1_004)
+            .unwrap_or_else(|e| panic!("next1: {e}"));
+        assert_eq!(vm.onboarding_step, OnboardingStep::ProviderSetup);
+        let vm = ui
+            .handle_command(HudCommand::NextOnboardingStep, 1_005)
+            .unwrap_or_else(|e| panic!("next2: {e}"));
+        assert_eq!(vm.onboarding_step, OnboardingStep::TryDemo);
+        let vm = ui
+            .handle_command(HudCommand::RunDemoTask, 1_006)
+            .unwrap_or_else(|e| panic!("demo: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::ExpandedDrawer);
+        assert_eq!(ink.current_shapes().len(), 1);
+
+        // Global hotkey EmergencyAbort clears InkOverlay; ToggleHud hides HUD; Tray Quit signals quit
+        platform.push_hotkey(GlobalHotkeyEvent::EmergencyAbort);
+        platform.push_hotkey(GlobalHotkeyEvent::ToggleHud);
+        tray.push_menu_action(TrayMenuAction::OpenSettings);
+        tray.push_menu_action(TrayMenuAction::Quit);
+
+        let quit = ui.poll_platform_events(1_007);
+        assert_eq!(quit, Some(TrayMenuAction::Quit));
+        assert!(ink.current_shapes().is_empty());
+        let vm = ui
+            .refresh(1_008)
+            .unwrap_or_else(|e| panic!("refresh2: {e}"));
+        assert_eq!(vm.panel_mode, HudPanelMode::Settings);
+        assert!(vm.hud_visible);
+    }
 }

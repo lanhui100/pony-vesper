@@ -39,6 +39,46 @@ pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     out
 }
 
+/// Converts an `0xRRGGBB` RGB value into a Win32 GDI `COLORREF` (`0x00BBGGRR`).
+pub fn ink_color_bgr(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+/// Clamps a desktop-space ink rectangle `(x, y, w, h)` into virtual-screen local coordinates
+/// `(left, top, right, bottom)` for safe GDI rendering. Returns `None` if completely outside.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_ink_rect(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let lx0 = i64::from(x) - i64::from(vx);
+    let ly0 = i64::from(y) - i64::from(vy);
+    let lx1 = lx0.saturating_add(i64::from(w.max(1)));
+    let ly1 = ly0.saturating_add(i64::from(h.max(1)));
+    let max_x = i64::from(vw);
+    let max_y = i64::from(vh);
+    if lx1 <= 0 || ly1 <= 0 || lx0 >= max_x || ly0 >= max_y {
+        return None;
+    }
+    let cl0 = lx0.clamp(0, max_x.saturating_sub(1)) as i32;
+    let ct0 = ly0.clamp(0, max_y.saturating_sub(1)) as i32;
+    let cl1 = lx1.clamp(i64::from(cl0) + 1, max_x) as i32;
+    let ct1 = ly1.clamp(i64::from(ct0) + 1, max_y) as i32;
+    Some((cl0, ct0, cl1, ct1))
+}
+
 #[cfg(all(feature = "os-native", target_os = "windows"))]
 mod win32_impl {
     use std::ffi::c_void;
@@ -303,38 +343,198 @@ mod win32_impl {
         }
     }
 
-    enum TrayCommand {
-        SetStatus(TrayStatus),
-        Shutdown,
+    const NIF_MESSAGE: u32 = 0x0000_0001;
+    const WM_TRAYICON: u32 = 0x8002;
+    const WM_APP_TRAY_CMD: u32 = 0x8003;
+    const WM_LBUTTONUP: isize = 0x0202;
+    const WM_RBUTTONUP: isize = 0x0205;
+    const WM_CONTEXTMENU: isize = 0x007B;
+    const MF_STRING: u32 = 0x0000_0000;
+    const MF_SEPARATOR: u32 = 0x0000_0800;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    const MENU_ID_TOGGLE_HUD: u32 = 1001;
+    const MENU_ID_TOGGLE_MUTE: u32 = 1002;
+    const MENU_ID_SETTINGS: u32 = 1003;
+    const MENU_ID_STOP: u32 = 1004;
+    const MENU_ID_QUIT: u32 = 1005;
+
+    type Hmenu = *mut c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreatePopupMenu() -> Hmenu;
+        fn AppendMenuW(
+            h_menu: Hmenu,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
+        fn TrackPopupMenu(
+            h_menu: Hmenu,
+            u_flags: u32,
+            x: i32,
+            y: i32,
+            n_reserved: i32,
+            hwnd: Hwnd,
+            prc_rect: *const Rect,
+        ) -> i32;
+        fn DestroyMenu(h_menu: Hmenu) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     }
 
-    /// Real Win32 system tray adapter backed by `Shell_NotifyIconW` on an `HWND_MESSAGE` worker.
+    static TRAY_ACTION_QUEUE: std::sync::Mutex<
+        Option<
+            std::sync::Arc<
+                std::sync::Mutex<std::collections::VecDeque<crate::driver::TrayMenuAction>>,
+            >,
+        >,
+    > = std::sync::Mutex::new(None);
+
+    fn push_tray_menu_action(action: crate::driver::TrayMenuAction) {
+        if let Ok(g) = TRAY_ACTION_QUEUE.lock() {
+            if let Some(ref q) = *g {
+                if let Ok(mut dq) = q.lock() {
+                    if dq.len() < 32 {
+                        dq.push_back(action);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        match msg {
+            WM_TRAYICON => {
+                if l_param == WM_LBUTTONUP {
+                    push_tray_menu_action(crate::driver::TrayMenuAction::ToggleHud);
+                } else if l_param == WM_RBUTTONUP || l_param == WM_CONTEXTMENU {
+                    let hmenu = CreatePopupMenu();
+                    if !hmenu.is_null() {
+                        let s_hud: Vec<u16> = "Show / Hide HUD ".encode_utf16().collect();
+                        let s_mute: Vec<u16> = "Mute / Unmute Voice ".encode_utf16().collect();
+                        let s_set: Vec<u16> = "Settings... ".encode_utf16().collect();
+                        let s_stop: Vec<u16> = "Emergency Stop ".encode_utf16().collect();
+                        let s_quit: Vec<u16> = "Quit Pony-Vesper ".encode_utf16().collect();
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            MENU_ID_TOGGLE_HUD as usize,
+                            s_hud.as_ptr(),
+                        );
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            MENU_ID_TOGGLE_MUTE as usize,
+                            s_mute.as_ptr(),
+                        );
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            MENU_ID_SETTINGS as usize,
+                            s_set.as_ptr(),
+                        );
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                        let _ =
+                            AppendMenuW(hmenu, MF_STRING, MENU_ID_STOP as usize, s_stop.as_ptr());
+                        let _ =
+                            AppendMenuW(hmenu, MF_STRING, MENU_ID_QUIT as usize, s_quit.as_ptr());
+                        let mut pt = Point { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenu(
+                            hmenu,
+                            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            null(),
+                        ) as u32;
+                        let _ = DestroyMenu(hmenu);
+                        match cmd {
+                            MENU_ID_TOGGLE_HUD => {
+                                push_tray_menu_action(crate::driver::TrayMenuAction::ToggleHud);
+                            }
+                            MENU_ID_TOGGLE_MUTE => {
+                                push_tray_menu_action(crate::driver::TrayMenuAction::ToggleMute);
+                            }
+                            MENU_ID_SETTINGS => {
+                                push_tray_menu_action(crate::driver::TrayMenuAction::OpenSettings);
+                            }
+                            MENU_ID_STOP => {
+                                push_tray_menu_action(crate::driver::TrayMenuAction::EmergencyStop);
+                            }
+                            MENU_ID_QUIT => {
+                                push_tray_menu_action(crate::driver::TrayMenuAction::Quit);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+
+    /// Real Win32 system tray adapter backed by `Shell_NotifyIconW` with right-click popup menu.
     pub struct Win32TrayAdapter {
-        tx: Option<SyncSender<TrayCommand>>,
+        hwnd: AtomicUsize,
+        pending_status: std::sync::Arc<std::sync::Mutex<Option<TrayStatus>>>,
+        actions: std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<crate::driver::TrayMenuAction>>,
+        >,
         join_handle: Option<JoinHandle<()>>,
         available: bool,
     }
 
     impl Win32TrayAdapter {
         pub fn new() -> Self {
-            let (tx, rx) = mpsc::sync_channel::<TrayCommand>(16);
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+            let pending_status = std::sync::Arc::new(std::sync::Mutex::new(None::<TrayStatus>));
+            let status_bg = std::sync::Arc::clone(&pending_status);
+            let actions = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+                crate::driver::TrayMenuAction,
+            >::new()));
+            if let Ok(mut g) = TRAY_ACTION_QUEUE.lock() {
+                *g = Some(std::sync::Arc::clone(&actions));
+            }
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<(usize, bool)>(1);
 
             let handle = thread::Builder::new()
                 .name("vesper-win32-tray".to_string())
                 .spawn(move || {
-                    // Use built-in "STATIC" class under HWND_MESSAGE so no custom WNDCLASS registration is needed.
-                    let class_name: [u16; 7] = [
-                        b'S' as u16,
-                        b'T' as u16,
-                        b'A' as u16,
-                        b'T' as u16,
-                        b'I' as u16,
-                        b'C' as u16,
-                        0,
-                    ];
-                    // SAFETY: Creates a hidden message-only window owned by this worker thread.
+                    let class_name: Vec<u16> = "PonyVesperTrayWindow ".encode_utf16().collect();
+                    let wc = WndClassW {
+                        style: 0,
+                        lpfn_wnd_proc: tray_wnd_proc,
+                        cb_cls_extra: 0,
+                        cb_wnd_extra: 0,
+                        h_instance: null_mut(),
+                        h_icon: null_mut(),
+                        h_cursor: null_mut(),
+                        hbr_background: null_mut(),
+                        lpsz_menu_name: null(),
+                        lpsz_class_name: class_name.as_ptr(),
+                    };
+                    // SAFETY: Registers a hidden message window class for Shell_NotifyIconW callbacks.
                     let hwnd = unsafe {
+                        let _ = RegisterClassW(&wc);
                         CreateWindowExW(
                             0,
                             class_name.as_ptr(),
@@ -351,11 +551,10 @@ mod win32_impl {
                         )
                     };
                     if hwnd.is_null() {
-                        let _ = ready_tx.send(false);
+                        let _ = ready_tx.send((0, false));
                         return;
                     }
 
-                    // Load shared system application icon (does not require DestroyIcon).
                     // SAFETY: LoadIconW with null hInstance and IDI_APPLICATION returns a shared icon.
                     let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION as *const u16) };
 
@@ -363,8 +562,8 @@ mod win32_impl {
                         cb_size: size_of::<NotifyIconDataW>() as u32,
                         hwnd,
                         u_id: 1,
-                        u_flags: NIF_ICON | NIF_TIP,
-                        u_callback_message: 0,
+                        u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                        u_callback_message: WM_TRAYICON,
                         h_icon: icon,
                         sz_tip: encode_utf16_fixed(tray_tooltip_for_status(TrayStatus::Idle)),
                         dw_state: 0,
@@ -384,38 +583,40 @@ mod win32_impl {
 
                     // SAFETY: `nid.cb_size` matches exact struct size and `hwnd` is valid.
                     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
-                    let _ = ready_tx.send(added);
+                    let _ = ready_tx.send((hwnd as usize, added));
 
-                    while let Ok(cmd) = rx.recv() {
-                        match cmd {
-                            TrayCommand::SetStatus(status) => {
+                    // SAFETY: Runs standard Win32 message loop for tray click/menu and tooltip updates.
+                    unsafe {
+                        let mut msg: Msg = std::mem::zeroed();
+                        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                            if msg.message == WM_APP_TRAY_CMD {
                                 if added {
-                                    nid.u_flags = NIF_TIP;
-                                    nid.sz_tip =
-                                        encode_utf16_fixed(tray_tooltip_for_status(status));
-                                    // SAFETY: Updates tooltip on active tray icon.
-                                    unsafe {
+                                    if let Some(status) =
+                                        status_bg.lock().ok().and_then(|mut g| g.take())
+                                    {
+                                        nid.u_flags = NIF_TIP;
+                                        nid.sz_tip =
+                                            encode_utf16_fixed(tray_tooltip_for_status(status));
                                         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                                     }
                                 }
+                                continue;
                             }
-                            TrayCommand::Shutdown => break,
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
                         }
-                    }
-
-                    // SAFETY: Clean teardown of tray icon and message-only window.
-                    unsafe {
                         if added {
                             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                         }
-                        let _ = DestroyWindow(hwnd);
                     }
                 })
                 .ok();
 
-            let available = ready_rx.recv().unwrap_or(false);
+            let (raw_hwnd, available) = ready_rx.recv().unwrap_or((0, false));
             Self {
-                tx: Some(tx),
+                hwnd: AtomicUsize::new(raw_hwnd),
+                pending_status,
+                actions,
                 join_handle: handle,
                 available,
             }
@@ -433,9 +634,405 @@ mod win32_impl {
             if !self.available {
                 return Ok(());
             }
-            if let Some(ref tx) = self.tx {
-                let _ = tx.try_send(TrayCommand::SetStatus(status));
+            if let Ok(mut g) = self.pending_status.lock() {
+                *g = Some(status);
             }
+            let raw = self.hwnd.load(Ordering::SeqCst);
+            if raw != 0 {
+                // SAFETY: Signals the tray worker loop to refresh the tooltip text.
+                unsafe {
+                    let _ = PostMessageW(raw as Hwnd, WM_APP_TRAY_CMD, 0, 0);
+                }
+            }
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            self.available
+        }
+
+        fn poll_menu_action(&self) -> Option<crate::driver::TrayMenuAction> {
+            self.actions.lock().ok().and_then(|mut dq| dq.pop_front())
+        }
+    }
+
+    impl Drop for Win32TrayAdapter {
+        fn drop(&mut self) {
+            let raw = self.hwnd.swap(0, Ordering::SeqCst);
+            if raw != 0 {
+                // SAFETY: Posts WM_CLOSE to cleanly exit the tray message loop.
+                unsafe {
+                    let _ = PostMessageW(raw as Hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+            if let Ok(mut g) = TRAY_ACTION_QUEUE.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    // ---- Win32 full-screen click-through InkOverlay (Skydive / Benson visual annotations) ----
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOPMOST_U32: u32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT_U32: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW_U32: u32 = 0x0000_0080;
+    const WS_EX_LAYERED_U32: u32 = 0x0008_0000;
+    const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
+
+    const LWA_COLORKEY: u32 = 0x0000_0001;
+    const INK_COLOR_KEY: u32 = 0x0001_0001; // near-black chroma key
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_APP_INK_REFRESH: u32 = 0x8001;
+    const PS_SOLID: i32 = 0;
+    const NULL_BRUSH: i32 = 5;
+    const TRANSPARENT_BK: i32 = 1;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_NOCLIP: u32 = 0x0100;
+
+    type Hdc = *mut c_void;
+    type Hbrush = *mut c_void;
+    type Hpen = *mut c_void;
+    type Hgdiobj = *mut c_void;
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: Hdc,
+        f_erase: i32,
+        rc_paint: Rect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: Hicon,
+        h_cursor: *mut c_void,
+        hbr_background: Hbrush,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(
+            lp_msg: *mut Msg,
+            hwnd: Hwnd,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        fn BeginPaint(hwnd: Hwnd, lp_paint: *mut PaintStruct) -> Hdc;
+        fn EndPaint(hwnd: Hwnd, lp_paint: *const PaintStruct) -> i32;
+        fn FillRect(hdc: Hdc, lprc: *const Rect, hbr: Hbrush) -> i32;
+        fn DrawTextW(
+            hdc: Hdc,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> Hbrush;
+        fn CreatePen(i_style: i32, c_width: i32, color: u32) -> Hpen;
+        fn GetStockObject(i: i32) -> Hgdiobj;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(ho: Hgdiobj) -> i32;
+        fn RoundRect(
+            hdc: Hdc,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn Ellipse(hdc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+        fn MoveToEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
+        fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
+        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+    }
+
+    struct InkSharedState {
+        shapes: std::sync::Mutex<Vec<crate::driver::InkCommand>>,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    }
+
+    static ACTIVE_INK_STATE: std::sync::Mutex<Option<std::sync::Arc<InkSharedState>>> =
+        std::sync::Mutex::new(None);
+
+    unsafe extern "system" fn ink_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        match msg {
+            WM_APP_INK_REFRESH => {
+                let _ = InvalidateRect(hwnd, null(), 1);
+                0
+            }
+            WM_PAINT => {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let key_brush = CreateSolidBrush(INK_COLOR_KEY);
+                    if !key_brush.is_null() {
+                        let _ = FillRect(hdc, &ps.rc_paint, key_brush);
+                        let _ = DeleteObject(key_brush);
+                    }
+                    let state_opt = ACTIVE_INK_STATE.lock().ok().and_then(|g| g.clone());
+                    if let Some(st) = state_opt {
+                        let shapes = st.shapes.lock().map(|g| g.clone()).unwrap_or_default();
+                        let null_brush = GetStockObject(NULL_BRUSH);
+                        let old_brush = SelectObject(hdc, null_brush);
+                        let _ = SetBkMode(hdc, TRANSPARENT_BK);
+                        for cmd in &shapes {
+                            let Some((l, t, r, b)) = super::clamp_ink_rect(
+                                cmd.x, cmd.y, cmd.width, cmd.height, st.vx, st.vy, st.vw, st.vh,
+                            ) else {
+                                continue;
+                            };
+                            let bgr = super::ink_color_bgr(cmd.color_rgb);
+                            let pen = CreatePen(PS_SOLID, 3, bgr);
+                            if !pen.is_null() {
+                                let old_pen = SelectObject(hdc, pen);
+                                match cmd.kind {
+                                    crate::driver::InkShapeKind::HighlightRect => {
+                                        let _ = RoundRect(hdc, l, t, r, b, 10, 10);
+                                    }
+                                    crate::driver::InkShapeKind::Circle
+                                    | crate::driver::InkShapeKind::ClickRipple
+                                    | crate::driver::InkShapeKind::VirtualCursor => {
+                                        let _ = Ellipse(hdc, l, t, r, b);
+                                    }
+                                    crate::driver::InkShapeKind::Arrow => {
+                                        let _ = MoveToEx(hdc, l, t, null_mut());
+                                        let _ = LineTo(hdc, r, b);
+                                        let _ = Ellipse(hdc, r - 5, b - 5, r + 5, b + 5);
+                                    }
+                                }
+                                let _ = SelectObject(hdc, old_pen);
+                                let _ = DeleteObject(pen);
+                            }
+                            if !cmd.label.is_empty() {
+                                let _ = SetTextColor(hdc, bgr);
+                                let utf16: Vec<u16> = cmd.label.encode_utf16().collect();
+                                let mut rc = Rect {
+                                    left: l,
+                                    top: (t - 20).max(0),
+                                    right: r.max(l + 240),
+                                    bottom: t.max(20),
+                                };
+                                let _ = DrawTextW(
+                                    hdc,
+                                    utf16.as_ptr(),
+                                    utf16.len() as i32,
+                                    &mut rc,
+                                    DT_SINGLELINE | DT_NOCLIP,
+                                );
+                            }
+                        }
+                        let _ = SelectObject(hdc, old_brush);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+
+    /// Full-virtual-screen transparent click-through Win32 InkOverlay (`WDA_EXCLUDEFROMCAPTURE`).
+    pub struct Win32InkOverlay {
+        hwnd: AtomicUsize,
+        state: std::sync::Arc<InkSharedState>,
+        join_handle: Option<JoinHandle<()>>,
+        available: bool,
+    }
+
+    impl Win32InkOverlay {
+        pub fn new() -> Self {
+            // SAFETY: Read-only virtual desktop metrics.
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                )
+            };
+            let state = std::sync::Arc::new(InkSharedState {
+                shapes: std::sync::Mutex::new(Vec::new()),
+                vx,
+                vy,
+                vw,
+                vh,
+            });
+            if let Ok(mut g) = ACTIVE_INK_STATE.lock() {
+                *g = Some(std::sync::Arc::clone(&state));
+            }
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<usize>(1);
+            let handle = thread::Builder::new()
+                .name("vesper-win32-ink".to_string())
+                .spawn(move || {
+                    let class_name: Vec<u16> = "PonyVesperInkOverlay ".encode_utf16().collect();
+                    let wc = WndClassW {
+                        style: 0,
+                        lpfn_wnd_proc: ink_wnd_proc,
+                        cb_cls_extra: 0,
+                        cb_wnd_extra: 0,
+                        h_instance: null_mut(),
+                        h_icon: null_mut(),
+                        h_cursor: null_mut(),
+                        hbr_background: null_mut(),
+                        lpsz_menu_name: null(),
+                        lpsz_class_name: class_name.as_ptr(),
+                    };
+                    // SAFETY: Registers a lightweight click-through overlay class on this thread.
+                    unsafe {
+                        let _ = RegisterClassW(&wc);
+                        let ex_style = WS_EX_LAYERED_U32
+                            | WS_EX_TRANSPARENT_U32
+                            | WS_EX_TOPMOST_U32
+                            | WS_EX_NOACTIVATE_U32
+                            | WS_EX_TOOLWINDOW_U32;
+                        let hwnd = CreateWindowExW(
+                            ex_style,
+                            class_name.as_ptr(),
+                            null(),
+                            WS_POPUP,
+                            vx,
+                            vy,
+                            vw,
+                            vh,
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                        );
+                        if hwnd.is_null() {
+                            let _ = ready_tx.send(0);
+                            return;
+                        }
+                        let _ = SetLayeredWindowAttributes(hwnd, INK_COLOR_KEY, 0, LWA_COLORKEY);
+                        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = ready_tx.send(hwnd as usize);
+
+                        let mut msg: Msg = std::mem::zeroed();
+                        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
+                        }
+                    }
+                })
+                .ok();
+            let raw_hwnd = ready_rx.recv().unwrap_or(0);
+            Self {
+                hwnd: AtomicUsize::new(raw_hwnd),
+                state,
+                join_handle: handle,
+                available: raw_hwnd != 0,
+            }
+        }
+
+        fn trigger_repaint(&self) {
+            let raw = self.hwnd.load(Ordering::SeqCst);
+            if raw != 0 {
+                // SAFETY: Posts an asynchronous repaint message to the overlay window thread.
+                unsafe {
+                    let _ = PostMessageW(raw as Hwnd, WM_APP_INK_REFRESH, 0, 0);
+                }
+            }
+        }
+    }
+
+    impl Default for Win32InkOverlay {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl crate::driver::InkOverlayExt for Win32InkOverlay {
+        fn set_shapes(&self, shapes: &[crate::driver::InkCommand]) -> Result<(), PlatformError> {
+            if let Ok(mut g) = self.state.shapes.lock() {
+                *g = shapes.to_vec();
+            }
+            self.trigger_repaint();
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<(), PlatformError> {
+            if let Ok(mut g) = self.state.shapes.lock() {
+                g.clear();
+            }
+            self.trigger_repaint();
             Ok(())
         }
 
@@ -444,21 +1041,27 @@ mod win32_impl {
         }
     }
 
-    impl Drop for Win32TrayAdapter {
+    impl Drop for Win32InkOverlay {
         fn drop(&mut self) {
-            if let Some(tx) = self.tx.take() {
-                let _ = tx.try_send(TrayCommand::Shutdown);
-                drop(tx);
+            let raw = self.hwnd.swap(0, Ordering::SeqCst);
+            if raw != 0 {
+                // SAFETY: Posts WM_CLOSE to terminate the overlay message loop cleanly.
+                unsafe {
+                    let _ = PostMessageW(raw as Hwnd, WM_CLOSE, 0, 0);
+                }
             }
             if let Some(handle) = self.join_handle.take() {
                 let _ = handle.join();
+            }
+            if let Ok(mut g) = ACTIVE_INK_STATE.lock() {
+                *g = None;
             }
         }
     }
 }
 
 #[cfg(all(feature = "os-native", target_os = "windows"))]
-pub use win32_impl::{Win32OverlayWindow, Win32TrayAdapter};
+pub use win32_impl::{Win32InkOverlay, Win32OverlayWindow, Win32TrayAdapter};
 
 #[cfg(test)]
 mod tests {
@@ -484,5 +1087,15 @@ mod tests {
         // Buffer of size 3 (max 2 units + NUL): 'a' (1) fits, '😀' (2) must NOT be split!
         let small = encode_utf16_fixed::<3>("a😀");
         assert_eq!(small, [b'a' as u16, 0, 0]);
+    }
+
+    #[test]
+    fn ink_color_and_rect_clamping_handle_multi_monitor_and_oob() {
+        assert_eq!(ink_color_bgr(0x3b82f6), 0x00f6823b);
+        assert_eq!(
+            clamp_ink_rect(-100, 50, 200, 100, -1920, 0, 3840, 1080),
+            Some((1820, 50, 2020, 150))
+        );
+        assert_eq!(clamp_ink_rect(5000, 5000, 50, 50, 0, 0, 1920, 1080), None);
     }
 }

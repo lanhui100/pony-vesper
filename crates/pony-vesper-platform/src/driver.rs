@@ -141,6 +141,63 @@ impl Drop for CaptureHideGuard<'_> {
     }
 }
 
+/// Kind of visual annotation rendered on the transparent click-through `InkOverlay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InkShapeKind {
+    HighlightRect,
+    Circle,
+    Arrow,
+    ClickRipple,
+    VirtualCursor,
+}
+
+/// A single screen-space overlay annotation command in physical desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InkCommand {
+    pub kind: InkShapeKind,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// RGB color (`0xRRGGBB`).
+    pub color_rgb: u32,
+    pub label: String,
+}
+
+/// Transparent full-screen click-through overlay for Skydive/Benson visual highlights,
+/// click ripples, virtual cursor, and Guide Mode annotations.
+pub trait InkOverlayExt: Send + Sync {
+    fn set_shapes(&self, shapes: &[InkCommand]) -> Result<(), PlatformError>;
+    fn clear(&self) -> Result<(), PlatformError>;
+    fn is_available(&self) -> bool {
+        false
+    }
+}
+
+/// No-op ink overlay used in headless/non-native environments.
+#[derive(Debug, Default)]
+pub struct NoopInkOverlay;
+
+impl InkOverlayExt for NoopInkOverlay {
+    fn set_shapes(&self, _shapes: &[InkCommand]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// User-triggered actions from the OS system tray menu or tray icon click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuAction {
+    ToggleHud,
+    ToggleMute,
+    OpenSettings,
+    EmergencyStop,
+    Quit,
+}
+
 /// Thin platform-native system tray interface (avoids gpui-tray version conflicts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayStatus {
@@ -153,6 +210,10 @@ pub enum TrayStatus {
 pub trait TrayAdapter: Send + Sync {
     fn set_status(&self, status: TrayStatus) -> Result<(), PlatformError>;
     fn is_available(&self) -> bool;
+    /// Polls any pending tray click or context-menu action (non-blocking).
+    fn poll_menu_action(&self) -> Option<TrayMenuAction> {
+        None
+    }
 }
 
 /// Main OS abstraction trait.
@@ -180,6 +241,10 @@ pub trait PlatformDriver: Send + Sync {
     fn release_all_modifiers_and_buttons(&self) -> Result<(), PlatformError>;
     fn current_generation(&self) -> u64;
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool;
+    /// Polls any pending OS-level global hotkey event (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`).
+    fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
+        None
+    }
 }
 
 /// RAII guard guaranteeing held keys/mouse buttons are always released on Drop,

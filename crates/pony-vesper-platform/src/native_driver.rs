@@ -803,6 +803,10 @@ impl PlatformDriver for NativePlatformDriver {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn poll_global_hotkey(&self) -> Option<GlobalHotkeyEvent> {
+        NativePlatformDriver::poll_global_hotkey(self)
+    }
+
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {
         let tag = match event {
             ObservedInputEvent::MouseMoved { tag, .. }

@@ -5,10 +5,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use pony_vesper_core::{
-    AgentEngine, AgentProgressEvent, AgentState, CoreError, GuideAnnotation, HudSnapshot,
-    LlmProviderKind,
+    AgentEngine, AgentProgressEvent, AgentState, AnnotationKind, CoreError, GuideAnnotation,
+    HudSnapshot, LlmProviderKind,
 };
-use pony_vesper_platform::{OverlayWindowExt, PlatformError, TrayAdapter, TrayStatus};
+use pony_vesper_platform::{
+    GlobalHotkeyEvent, InkCommand, InkOverlayExt, InkShapeKind, NoopInkOverlay, OverlayWindowExt,
+    PlatformError, TrayAdapter, TrayMenuAction, TrayStatus,
+};
 use pony_vesper_safety::{
     ApprovalChannel, DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, Redacted, TriggerSource,
 };
@@ -89,11 +92,68 @@ impl From<SettingsError> for UiError {
     }
 }
 
+/// Dock alignment for the floating Skydive/Benson `StatusPill` capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomCenter,
+}
+
+impl DockPosition {
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::TopLeft => Self::TopCenter,
+            Self::TopCenter => Self::TopRight,
+            Self::TopRight => Self::BottomCenter,
+            Self::BottomCenter => Self::TopLeft,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top-Left",
+            Self::TopCenter => "Top-Center",
+            Self::TopRight => "Top-Right",
+            Self::BottomCenter => "Bottom-Center",
+        }
+    }
+}
+
+/// Active presentation mode of the floating HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudPanelMode {
+    CollapsedPill,
+    ExpandedDrawer,
+    Settings,
+    Onboarding,
+}
+
+/// 3-step first-run onboarding progression (Welcome -> Provider -> Keyless Try Demo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingStep {
+    Welcome,
+    ProviderSetup,
+    TryDemo,
+}
+
+impl OnboardingStep {
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::Welcome => Some(Self::ProviderSetup),
+            Self::ProviderSetup => Some(Self::TryDemo),
+            Self::TryDemo => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationCardModel {
     pub token_id: String,
     pub summary_redacted: String,
     pub expires_in_secs: u64,
+    pub total_ttl_secs: u64,
     pub is_expired: bool,
 }
 
@@ -112,7 +172,13 @@ pub struct HudViewModel {
     pub pending_confirmation: Option<ConfirmationCardModel>,
     pub step_status: String,
     pub has_paused_goal: bool,
+    pub is_running_goal: bool,
     pub active_annotations: Vec<GuideAnnotation>,
+    pub panel_mode: HudPanelMode,
+    pub dock_position: DockPosition,
+    pub onboarding_step: OnboardingStep,
+    pub onboarding_completed: bool,
+    pub hud_visible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,8 +194,16 @@ pub enum HudCommand {
     OpenSettings,
     CloseSettings,
     ResumePaused,
+    PauseGoal,
     SteerGoal(String),
     ClearAnnotations,
+    ToggleExpand,
+    ToggleVisibility,
+    CycleDockPosition,
+    OpenOnboarding,
+    NextOnboardingStep,
+    FinishOnboarding,
+    RunDemoTask,
     ApplySettings {
         draft: SettingsDraft,
         new_api_key: Option<Redacted<String>>,
@@ -141,11 +215,17 @@ pub struct UiController {
     voice: VoiceController,
     tts: Arc<dyn TtsEngine>,
     overlay_window: Arc<dyn OverlayWindowExt>,
+    ink_overlay: Arc<dyn InkOverlayExt>,
     tray: Arc<dyn TrayAdapter>,
     overlay_canvas: OverlayCanvasModel,
     voice_status_redacted: String,
     step_status: String,
     settings_open: bool,
+    panel_mode: HudPanelMode,
+    dock_position: DockPosition,
+    onboarding_step: OnboardingStep,
+    onboarding_completed: bool,
+    hud_visible: bool,
     settings: SettingsViewModel,
     chat_history: Vec<ChatEntry>,
     on_settings_saved: Option<SettingsSavedCallback>,
@@ -172,11 +252,17 @@ impl UiController {
             voice,
             tts,
             overlay_window,
+            ink_overlay: Arc::new(NoopInkOverlay),
             tray,
             overlay_canvas: OverlayCanvasModel::new(),
             voice_status_redacted: "Voice Idle".into(),
             step_status: String::new(),
             settings_open: false,
+            panel_mode: HudPanelMode::CollapsedPill,
+            dock_position: DockPosition::TopCenter,
+            onboarding_step: OnboardingStep::Welcome,
+            onboarding_completed: true,
+            hud_visible: true,
             settings,
             chat_history: Vec::new(),
             on_settings_saved: None,
@@ -186,6 +272,11 @@ impl UiController {
 
     pub fn with_diagnostics(mut self, diagnostics: Arc<dyn DiagnosticsSink>) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+
+    pub fn with_ink_overlay(mut self, ink_overlay: Arc<dyn InkOverlayExt>) -> Self {
+        self.ink_overlay = ink_overlay;
         self
     }
 
@@ -346,6 +437,7 @@ impl UiController {
             }
             AgentProgressEvent::AnnotationsUpdated(anns) => {
                 self.step_status = format!("Showing {} screen annotation(s)", anns.len());
+                self.sync_annotations_to_ink(anns);
             }
             AgentProgressEvent::Paused { reason, step } => {
                 self.step_status = format!("Paused at step {step}: {reason}");
@@ -443,6 +535,74 @@ impl UiController {
         }
     }
 
+    fn sync_annotations_to_ink(&self, anns: &[GuideAnnotation]) {
+        if anns.is_empty() {
+            let _ = self.ink_overlay.clear();
+            return;
+        }
+        let cmds: Vec<InkCommand> = anns
+            .iter()
+            .map(|a| {
+                let (kind, color_rgb) = match a.kind {
+                    AnnotationKind::HighlightBox => (InkShapeKind::HighlightRect, 0x3b82f6),
+                    AnnotationKind::Circle => (InkShapeKind::Circle, 0x10b981),
+                    AnnotationKind::Arrow => (InkShapeKind::Arrow, 0xf59e0b),
+                    AnnotationKind::Label => (InkShapeKind::HighlightRect, 0x8b5cf6),
+                };
+                InkCommand {
+                    kind,
+                    x: a.x,
+                    y: a.y,
+                    width: a.width,
+                    height: a.height,
+                    color_rgb,
+                    label: a.label.clone(),
+                }
+            })
+            .collect();
+        let _ = self.ink_overlay.set_shapes(&cmds);
+    }
+
+    /// Polls OS global hotkeys (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`) and
+    /// system tray context-menu actions. Returns `Some(TrayMenuAction::Quit)` when the
+    /// user selected Quit from the tray menu.
+    pub fn poll_platform_events(&mut self, now_utc_secs: u64) -> Option<TrayMenuAction> {
+        let platform = self.engine.platform_driver();
+        while let Some(hk) = platform.poll_global_hotkey() {
+            match hk {
+                GlobalHotkeyEvent::ToggleHud => {
+                    let _ = self.handle_command(HudCommand::ToggleVisibility, now_utc_secs);
+                }
+                GlobalHotkeyEvent::VoiceCapture => {
+                    let _ = self.handle_command(HudCommand::ToggleMute, now_utc_secs);
+                }
+                GlobalHotkeyEvent::EmergencyAbort => {
+                    let _ = self.handle_command(HudCommand::GlobalInterrupt, now_utc_secs);
+                }
+            }
+        }
+        while let Some(act) = self.tray.poll_menu_action() {
+            match act {
+                TrayMenuAction::ToggleHud => {
+                    let _ = self.handle_command(HudCommand::ToggleVisibility, now_utc_secs);
+                }
+                TrayMenuAction::ToggleMute => {
+                    let _ = self.handle_command(HudCommand::ToggleMute, now_utc_secs);
+                }
+                TrayMenuAction::OpenSettings => {
+                    self.hud_visible = true;
+                    let _ = self.overlay_window.restore_after_capture();
+                    let _ = self.handle_command(HudCommand::OpenSettings, now_utc_secs);
+                }
+                TrayMenuAction::EmergencyStop => {
+                    let _ = self.handle_command(HudCommand::GlobalInterrupt, now_utc_secs);
+                }
+                TrayMenuAction::Quit => return Some(TrayMenuAction::Quit),
+            }
+        }
+        None
+    }
+
     pub fn handle_command(
         &mut self,
         cmd: HudCommand,
@@ -520,6 +680,8 @@ impl UiController {
                 self.engine.global_kill_switch();
                 self.tts.stop();
                 self.overlay_canvas.clear();
+                let _ = self.ink_overlay.clear();
+                self.step_status = "Stopped".to_string();
                 self.push_chat(ChatRole::System, "Interrupted.");
                 self.refresh(now_utc_secs)
             }
@@ -537,10 +699,40 @@ impl UiController {
             }
             HudCommand::OpenSettings => {
                 self.settings_open = true;
+                self.panel_mode = HudPanelMode::Settings;
                 self.refresh(now_utc_secs)
             }
             HudCommand::CloseSettings => {
                 self.settings_open = false;
+                self.panel_mode = HudPanelMode::ExpandedDrawer;
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ToggleExpand => {
+                self.settings_open = false;
+                self.panel_mode = match self.panel_mode {
+                    HudPanelMode::CollapsedPill => HudPanelMode::ExpandedDrawer,
+                    HudPanelMode::ExpandedDrawer
+                    | HudPanelMode::Settings
+                    | HudPanelMode::Onboarding => HudPanelMode::CollapsedPill,
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ToggleVisibility => {
+                self.hud_visible = !self.hud_visible;
+                if self.hud_visible {
+                    let _ = self.overlay_window.restore_after_capture();
+                } else {
+                    let _ = self.overlay_window.hide_for_capture();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::CycleDockPosition => {
+                self.dock_position = self.dock_position.cycle_next();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::PauseGoal => {
+                self.engine.pause_active_goal("Paused from HUD");
+                self.step_status = "Paused — click Resume to continue".to_string();
                 self.refresh(now_utc_secs)
             }
             HudCommand::ResumePaused => {
@@ -558,6 +750,47 @@ impl UiController {
             }
             HudCommand::ClearAnnotations => {
                 self.engine.clear_annotations();
+                let _ = self.ink_overlay.clear();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::OpenOnboarding => {
+                self.settings_open = false;
+                self.onboarding_step = OnboardingStep::Welcome;
+                self.panel_mode = HudPanelMode::Onboarding;
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::NextOnboardingStep => {
+                if let Some(next) = self.onboarding_step.next() {
+                    self.onboarding_step = next;
+                } else {
+                    self.onboarding_completed = true;
+                    self.panel_mode = HudPanelMode::ExpandedDrawer;
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::FinishOnboarding => {
+                self.onboarding_completed = true;
+                self.panel_mode = HudPanelMode::CollapsedPill;
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::RunDemoTask => {
+                let demo_ann = GuideAnnotation {
+                    kind: AnnotationKind::HighlightBox,
+                    x: 120,
+                    y: 120,
+                    width: 280,
+                    height: 90,
+                    label: "Demo Guide Highlight ($0 local)".into(),
+                    color_hex: 0x3b82f6,
+                };
+                self.sync_annotations_to_ink(&[demo_ann]);
+                self.step_status = "Demo complete ($0 local — InkOverlay active)".to_string();
+                self.push_chat(
+                    ChatRole::Assistant,
+                    "Demo ready! Try saying 'scroll down', 'undo', or press Alt+Space to toggle the floating capsule.",
+                );
+                self.onboarding_completed = true;
+                self.panel_mode = HudPanelMode::ExpandedDrawer;
                 self.refresh(now_utc_secs)
             }
             HudCommand::ApplySettings { draft, new_api_key } => {
@@ -667,6 +900,7 @@ impl UiController {
                 token_id: tok.token_id,
                 summary_redacted: privacy.redact_text(&tok.summary),
                 expires_in_secs: remaining,
+                total_ttl_secs: pony_vesper_safety::MAX_CONFIRMATION_TTL_SECS,
                 is_expired: now_utc_secs >= tok.expires_at_secs,
             }
         });
@@ -689,7 +923,13 @@ impl UiController {
             pending_confirmation,
             step_status: self.step_status.clone(),
             has_paused_goal: self.engine.has_paused_goal(),
+            is_running_goal: self.engine.is_running_goal(),
             active_annotations: self.engine.active_annotations(),
+            panel_mode: self.panel_mode,
+            dock_position: self.dock_position,
+            onboarding_step: self.onboarding_step,
+            onboarding_completed: self.onboarding_completed,
+            hud_visible: self.hud_visible,
         }
     }
 }

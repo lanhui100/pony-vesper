@@ -301,7 +301,15 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
     #[cfg(not(all(feature = "os-native", target_os = "windows")))]
     let tray: Arc<dyn pony_vesper_platform::TrayAdapter> = Arc::new(MockTrayAdapter::new(true));
 
+    #[cfg(all(feature = "os-native", target_os = "windows"))]
+    let ink_overlay: Arc<dyn pony_vesper_platform::InkOverlayExt> =
+        Arc::new(pony_vesper_platform::Win32InkOverlay::new());
+    #[cfg(not(all(feature = "os-native", target_os = "windows")))]
+    let ink_overlay: Arc<dyn pony_vesper_platform::InkOverlayExt> =
+        Arc::new(pony_vesper_platform::NoopInkOverlay);
+
     let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
+        .with_ink_overlay(ink_overlay)
         .with_diagnostics(config.diagnostics.clone());
     if let Some(save_path) = config.config_path.clone() {
         let diag = config.diagnostics.clone();

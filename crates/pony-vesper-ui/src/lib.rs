@@ -21,8 +21,8 @@ pub(crate) mod settings;
 pub mod gpui_app;
 
 pub use hud::{
-    ChatEntry, ChatRole, ConfirmationCardModel, HudCommand, HudViewModel, SettingsSavedCallback,
-    UiController, UiError, MAX_CHAT_HISTORY,
+    ChatEntry, ChatRole, ConfirmationCardModel, DockPosition, HudCommand, HudPanelMode,
+    HudViewModel, OnboardingStep, SettingsSavedCallback, UiController, UiError, MAX_CHAT_HISTORY,
 };
 pub use overlay::{OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS};
 pub use settings::{SettingsDraft, SettingsError, SettingsViewModel};

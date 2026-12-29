@@ -429,6 +429,10 @@ impl AgentEngine {
     }
 
     /// Returns true if a multi-step goal is currently executing on this engine.
+    pub fn platform_driver(&self) -> Arc<dyn PlatformDriver> {
+        Arc::clone(&self.platform)
+    }
+
     pub fn is_running_goal(&self) -> bool {
         self.active_run.load(Ordering::Acquire)
     }
