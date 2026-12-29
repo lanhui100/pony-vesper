@@ -13,7 +13,10 @@ use pony_vesper_safety::{
 };
 
 use crate::cost::{CostError, CostGuard, CostSnapshot};
-use crate::llm::{build_plan_request, LlmError, LlmTransport, ProviderConfig};
+use crate::llm::{
+    build_plan_request, is_zdr_verified_endpoint, strip_url_query_and_fragment, LlmError,
+    LlmTransport, ProviderConfig,
+};
 use crate::router::{FastPathCommand, FastPathPreview, FastPathRouter, UndoError, UndoStack};
 use crate::state_machine::{transition, AgentEvent, AgentState, TransitionError};
 
@@ -124,7 +127,7 @@ pub struct AgentEngine {
     privacy: Arc<PrivacyShield>,
     platform: Arc<dyn PlatformDriver>,
     cost: Arc<CostGuard>,
-    llm_cfg: ProviderConfig,
+    llm_cfg: Arc<Mutex<ProviderConfig>>,
     llm_transport: Arc<dyn LlmTransport>,
     inner: Mutex<EngineInner>,
 }
@@ -143,7 +146,7 @@ impl AgentEngine {
             privacy,
             platform,
             cost,
-            llm_cfg,
+            llm_cfg: Arc::new(Mutex::new(llm_cfg)),
             llm_transport,
             inner: Mutex::new(EngineInner {
                 state: AgentState::Idle,
@@ -162,6 +165,37 @@ impl AgentEngine {
 
     pub fn privacy_shield(&self) -> &Arc<PrivacyShield> {
         &self.privacy
+    }
+
+    pub fn shared_provider_config(&self) -> Arc<Mutex<ProviderConfig>> {
+        Arc::clone(&self.llm_cfg)
+    }
+
+    pub fn provider_config(&self) -> Result<ProviderConfig, CoreError> {
+        self.llm_cfg
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| CoreError::LockPoisoned)
+    }
+
+    /// Updates runtime LLM provider settings while re-enforcing ZDR endpoint validation.
+    pub fn update_provider_config(&self, cfg: ProviderConfig) -> Result<(), CoreError> {
+        if cfg.zero_data_retention && !is_zdr_verified_endpoint(&cfg.endpoint_url) {
+            return Err(CoreError::Llm(LlmError::ZdrEndpointRejected {
+                endpoint: strip_url_query_and_fragment(&cfg.endpoint_url),
+            }));
+        }
+        let mut guard = self.llm_cfg.lock().map_err(|_| CoreError::LockPoisoned)?;
+        *guard = cfg;
+        Ok(())
+    }
+
+    pub fn daily_limit_micros(&self) -> u64 {
+        self.cost.daily_limit_micros()
+    }
+
+    pub fn update_daily_budget(&self, daily_limit_micros: u64) {
+        self.cost.set_daily_limit_micros(daily_limit_micros);
     }
 
     /// Encapsulated read-only UI tree fetch enforced through `PrivacyShield`.
@@ -267,7 +301,14 @@ impl AgentEngine {
         // Reserve budget & validate ZDR request BEFORE entering Planning state so
         // pre-flight errors never leave the engine stuck in Planning.
         let reservation = self.cost.reserve(estimated_max_cost_micros, now_utc_secs)?;
-        let req = match build_plan_request(&self.llm_cfg, command_text, Some(&ui_tree)) {
+        let active_cfg = match self.provider_config() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.cost.cancel(reservation);
+                return Err(e);
+            }
+        };
+        let req = match build_plan_request(&active_cfg, command_text, Some(&ui_tree)) {
             Ok(r) => r,
             Err(e) => {
                 let _ = self.cost.cancel(reservation);

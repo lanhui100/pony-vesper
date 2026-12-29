@@ -20,6 +20,9 @@ pub(crate) mod settings;
 #[cfg(feature = "gpui-native")]
 pub mod gpui_app;
 
-pub use hud::{ConfirmationCardModel, HudCommand, HudViewModel, UiController, UiError};
+pub use hud::{
+    ChatEntry, ChatRole, ConfirmationCardModel, HudCommand, HudViewModel, SettingsSavedCallback,
+    UiController, UiError, MAX_CHAT_HISTORY,
+};
 pub use overlay::{OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS};
 pub use settings::{SettingsDraft, SettingsError, SettingsViewModel};

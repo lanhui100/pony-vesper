@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, NoopDiagnosticsSink};
@@ -123,7 +124,7 @@ impl Drop for CostReservation {
 }
 
 pub struct CostGuard {
-    daily_limit_micros: u64,
+    daily_limit_micros: AtomicU64,
     persist_path: Option<PathBuf>,
     state: Arc<Mutex<LedgerState>>,
     persist_lock: Arc<Mutex<()>>,
@@ -153,7 +154,7 @@ impl CostGuard {
         }
 
         Ok(Self {
-            daily_limit_micros,
+            daily_limit_micros: AtomicU64::new(daily_limit_micros),
             persist_path,
             state: Arc::new(Mutex::new(initial)),
             persist_lock: Arc::new(Mutex::new(())),
@@ -166,6 +167,14 @@ impl CostGuard {
         self
     }
 
+    pub fn daily_limit_micros(&self) -> u64 {
+        self.daily_limit_micros.load(Ordering::SeqCst)
+    }
+
+    pub fn set_daily_limit_micros(&self, limit: u64) {
+        self.daily_limit_micros.store(limit, Ordering::SeqCst);
+    }
+
     /// Atomically reserve conservative upper-bound cost BEFORE dispatching an LLM request.
     /// Uses checked arithmetic to prevent overflow bypass.
     pub fn reserve(
@@ -174,6 +183,7 @@ impl CostGuard {
         now_utc_secs: u64,
     ) -> Result<CostReservation, CostError> {
         let current_day = now_utc_secs / SECONDS_PER_DAY;
+        let limit = self.daily_limit_micros();
         let mut st = self.state.lock().map_err(|_| CostError::LockPoisoned)?;
 
         if st.utc_day != current_day {
@@ -184,7 +194,7 @@ impl CostGuard {
 
         let committed_plus_reserved = st.spent_micros.checked_add(st.reserved_micros).ok_or(
             CostError::DailyBudgetExceeded {
-                daily_limit_micros: self.daily_limit_micros,
+                daily_limit_micros: limit,
                 committed_plus_reserved_micros: u64::MAX,
                 requested_micros: estimated_max_micros,
             },
@@ -193,14 +203,14 @@ impl CostGuard {
         let projected = committed_plus_reserved
             .checked_add(estimated_max_micros)
             .ok_or(CostError::DailyBudgetExceeded {
-                daily_limit_micros: self.daily_limit_micros,
+                daily_limit_micros: limit,
                 committed_plus_reserved_micros: committed_plus_reserved,
                 requested_micros: estimated_max_micros,
             })?;
 
-        if projected > self.daily_limit_micros {
+        if projected > limit {
             return Err(CostError::DailyBudgetExceeded {
-                daily_limit_micros: self.daily_limit_micros,
+                daily_limit_micros: limit,
                 committed_plus_reserved_micros: committed_plus_reserved,
                 requested_micros: estimated_max_micros,
             });
@@ -240,7 +250,7 @@ impl CostGuard {
 
             CostSnapshot {
                 utc_day: st.utc_day,
-                daily_limit_micros: self.daily_limit_micros,
+                daily_limit_micros: self.daily_limit_micros(),
                 spent_micros: st.spent_micros,
                 reserved_micros: st.reserved_micros,
             }
@@ -279,7 +289,7 @@ impl CostGuard {
         }
         Ok(CostSnapshot {
             utc_day: st.utc_day,
-            daily_limit_micros: self.daily_limit_micros,
+            daily_limit_micros: self.daily_limit_micros(),
             spent_micros: st.spent_micros,
             reserved_micros: st.reserved_micros,
         })

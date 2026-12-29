@@ -6,11 +6,16 @@ use pony_vesper_core::is_zdr_verified_endpoint;
 
 pub const MIN_DAILY_BUDGET_MICROS: u64 = 10_000; // $0.01
 pub const MAX_DAILY_BUDGET_MICROS: u64 = 100_000_000; // $100.00
+pub const MIN_SLEEP_TIMEOUT_SECS: u64 = 1;
+pub const MAX_SLEEP_TIMEOUT_SECS: u64 = 3_600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsError {
     BudgetOutOfRange,
     InvalidWakeWord,
+    InvalidSleepTimeout,
+    EmptyModel,
+    UnsafeEndpointUrl,
     EndpointNotZdrVerified,
 }
 
@@ -19,6 +24,13 @@ impl fmt::Display for SettingsError {
         match self {
             Self::BudgetOutOfRange => write!(f, "daily budget must be between $0.01 and $100.00"),
             Self::InvalidWakeWord => write!(f, "wake word must be 2..=32 ASCII/Unicode word chars"),
+            Self::InvalidSleepTimeout => {
+                write!(f, "sleep timeout must be between 1 and 3600 seconds")
+            }
+            Self::EmptyModel => write!(f, "model name must not be empty"),
+            Self::UnsafeEndpointUrl => {
+                write!(f, "endpoint URL must be https:// or local loopback http://")
+            }
             Self::EndpointNotZdrVerified => {
                 write!(
                     f,
@@ -87,6 +99,30 @@ impl SettingsViewModel {
     }
 }
 
+fn is_safe_endpoint_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return !authority.is_empty() && !authority.contains('@');
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return false;
+        }
+        let lower = authority.to_ascii_lowercase();
+        let host = if lower.starts_with("[::1]") {
+            "[::1]"
+        } else {
+            lower.split(':').next().unwrap_or("")
+        };
+        return matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    }
+    false
+}
+
 fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
     if !(MIN_DAILY_BUDGET_MICROS..=MAX_DAILY_BUDGET_MICROS).contains(&draft.daily_budget_micros) {
         return Err(SettingsError::BudgetOutOfRange);
@@ -98,7 +134,16 @@ fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
     {
         return Err(SettingsError::InvalidWakeWord);
     }
-    if draft.zero_data_retention && !is_zdr_verified_endpoint(&draft.endpoint_url) {
+    if !(MIN_SLEEP_TIMEOUT_SECS..=MAX_SLEEP_TIMEOUT_SECS).contains(&draft.sleep_timeout_secs) {
+        return Err(SettingsError::InvalidSleepTimeout);
+    }
+    if draft.model.trim().is_empty() {
+        return Err(SettingsError::EmptyModel);
+    }
+    if !is_safe_endpoint_url(draft.endpoint_url.trim()) {
+        return Err(SettingsError::UnsafeEndpointUrl);
+    }
+    if draft.zero_data_retention && !is_zdr_verified_endpoint(draft.endpoint_url.trim()) {
         return Err(SettingsError::EndpointNotZdrVerified);
     }
     Ok(())
@@ -371,5 +416,176 @@ mod tests {
         let logged = sink.0.lock().map(|g| g.join(" ")).unwrap_or_default();
         assert!(!logged.is_empty());
         assert!(!logged.contains("supersecret9876543210"));
+    }
+
+    #[test]
+    fn apply_settings_updates_runtime_config_and_rejects_invalid_zdr() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("settings-apply", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "Reply with secret sk-or-leak999888777666".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new(String::new()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let callback_hits = Arc::new(AtomicUsize::new(0));
+        let cb_clone = Arc::clone(&callback_hits);
+        let mut ui = UiController::new(
+            engine.clone(),
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui init: {e}"))
+        .with_settings_callback(Arc::new(move |_draft| {
+            cb_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Invalid ZDR endpoint must be rejected and leave config untouched.
+        let bad_draft = SettingsDraft {
+            endpoint_url: "https://untrusted.example.com/v1/chat".into(),
+            model: "evil".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 2_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 45,
+        };
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: bad_draft,
+                    new_api_key: Some(Redacted::new("sk-or-newkey1234567890".into())),
+                },
+                1_001
+            )
+            .is_err());
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.daily_limit_micros(), 5_000_000);
+
+        // Valid ZDR endpoint updates engine config, daily budget, masked key preview, and invokes callback.
+        let good_draft = SettingsDraft {
+            endpoint_url: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 12_500_000,
+            wake_word: "aurora".into(),
+            sleep_timeout_secs: 60,
+        };
+        let vm = ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: good_draft,
+                    new_api_key: Some(Redacted::new("sk-proj-newsecret1234567890".into())),
+                },
+                1_002,
+            )
+            .unwrap_or_else(|e| panic!("apply settings failed: {e}"));
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
+        assert!(!vm.settings_open);
+        assert_eq!(vm.settings.model, "gpt-4o");
+        assert!(vm.settings.api_key_masked.contains("redacted"));
+        assert!(!vm.settings.api_key_masked.contains("newsecret1234567890"));
+        assert_eq!(engine.daily_limit_micros(), 12_500_000);
+
+        // Chat history redacts both user input and assistant reply.
+        let vm2 = ui
+            .handle_command(
+                HudCommand::SubmitText("use key sk-ant-usersecret1122334455".into()),
+                1_003,
+            )
+            .unwrap_or_else(|e| panic!("submit text failed: {e}"));
+        let joined: String = vm2
+            .chat_history
+            .iter()
+            .map(|e| e.text_redacted.as_str())
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(!joined.contains("usersecret1122334455"));
+        assert!(!joined.contains("leak999888777666"));
+        assert!(vm2.chat_history.len() >= 2);
+
+        // Verify :443 ZDR endpoint preserves Anthropic provider kind.
+        let anthropic_443 = SettingsDraft {
+            endpoint_url: "https://api.anthropic.com:443/v1/messages".into(),
+            model: "claude-sonnet-4".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+        };
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: anthropic_443,
+                    new_api_key: None,
+                },
+                1_004,
+            )
+            .is_ok());
+        assert_eq!(
+            engine.provider_config().map(|c| c.kind).ok(),
+            Some(LlmProviderKind::Anthropic)
+        );
+    }
+
+    #[test]
+    fn settings_rejects_zero_timeout_empty_model_and_external_http() {
+        let base = SettingsDraft {
+            endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+            model: "anthropic/claude-sonnet-4".into(),
+            zero_data_retention: false,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+        };
+        let mut zero_timeout = base.clone();
+        zero_timeout.sleep_timeout_secs = 0;
+        assert_eq!(
+            SettingsViewModel::from_masked(zero_timeout, 0),
+            Err(SettingsError::InvalidSleepTimeout)
+        );
+
+        let mut empty_model = base.clone();
+        empty_model.model = "   ".into();
+        assert_eq!(
+            SettingsViewModel::from_masked(empty_model, 0),
+            Err(SettingsError::EmptyModel)
+        );
+
+        let mut plain_http = base.clone();
+        plain_http.endpoint_url = "http://evil.example.com/v1/chat".into();
+        assert_eq!(
+            SettingsViewModel::from_masked(plain_http, 0),
+            Err(SettingsError::UnsafeEndpointUrl)
+        );
+
+        let mut local_http = base;
+        local_http.endpoint_url = "http://127.0.0.1:11434/v1/chat/completions".into();
+        assert!(SettingsViewModel::from_masked(local_http, 0).is_ok());
     }
 }
