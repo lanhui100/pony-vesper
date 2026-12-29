@@ -5,8 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use pony_vesper_platform::{
-    ExecutionReceipt, InputGuard, ObservedInputEvent, PlatformDriver, PlatformError,
-    UiTreeSnapshot,
+    ExecutionReceipt, InputGuard, ObservedInputEvent, PlatformDriver, PlatformError, UiTreeSnapshot,
 };
 use pony_vesper_safety::{
     Action, ApprovalChannel, ConfirmationToken, GateDecision, PrivacyShield, SafetyError,
@@ -237,7 +236,8 @@ impl AgentEngine {
                     }
                     FastPathCommand::UndoLast => {
                         let entry = {
-                            let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                            let mut inner =
+                                self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
                             inner.undo.pop()?
                         };
                         if matches!(
@@ -446,35 +446,36 @@ impl AgentEngine {
 
         let live_ctx = self.platform.active_target_context()?;
         let gen_id = self.platform.current_generation();
-        let approved = match self
-            .gate
-            .approve_with_token(token_id, &live_ctx, channel, now_utc_secs)
-        {
-            Ok(a) => a,
-            Err(e) => {
-                // Unauthorized channels (Voice/MCP) never consume the token and must not
-                // disturb an active human confirmation card.
-                if !matches!(
-                    e,
-                    SafetyError::McpSelfApprovalForbidden | SafetyError::VoiceApprovalForbidden
-                ) {
-                    if let Ok(mut inner) = self.inner.lock() {
-                        inner.pending_confirmation = None;
-                        let ev = if matches!(e, SafetyError::TokenExpired) {
-                            AgentEvent::ConfirmationTimeout
-                        } else {
-                            AgentEvent::ExecutionFailed {
-                                reason: self.privacy.redact_text(&e.to_string()),
+        let approved =
+            match self
+                .gate
+                .approve_with_token(token_id, &live_ctx, channel, now_utc_secs)
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    // Unauthorized channels (Voice/MCP) never consume the token and must not
+                    // disturb an active human confirmation card.
+                    if !matches!(
+                        e,
+                        SafetyError::McpSelfApprovalForbidden | SafetyError::VoiceApprovalForbidden
+                    ) {
+                        if let Ok(mut inner) = self.inner.lock() {
+                            inner.pending_confirmation = None;
+                            let ev = if matches!(e, SafetyError::TokenExpired) {
+                                AgentEvent::ConfirmationTimeout
+                            } else {
+                                AgentEvent::ExecutionFailed {
+                                    reason: self.privacy.redact_text(&e.to_string()),
+                                }
+                            };
+                            if let Ok(next) = transition(&inner.state, ev) {
+                                inner.state = next;
                             }
-                        };
-                        if let Ok(next) = transition(&inner.state, ev) {
-                            inner.state = next;
                         }
                     }
+                    return Err(CoreError::Safety(e));
                 }
-                return Err(CoreError::Safety(e));
-            }
-        };
+            };
 
         {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -504,10 +505,7 @@ impl AgentEngine {
         self.snapshot(now_utc_secs)
     }
 
-    pub fn reject_pending_confirmation(
-        &self,
-        now_utc_secs: u64,
-    ) -> Result<HudSnapshot, CoreError> {
+    pub fn reject_pending_confirmation(&self, now_utc_secs: u64) -> Result<HudSnapshot, CoreError> {
         let _ = self.gate.revoke_all_pending();
         {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;

@@ -5,8 +5,8 @@ pub(crate) mod cost;
 pub(crate) mod http_transport;
 pub(crate) mod json;
 pub(crate) mod llm;
-pub(crate) mod secrets;
 pub(crate) mod router;
+pub(crate) mod secrets;
 pub(crate) mod state_machine;
 
 pub use agent::{AgentEngine, CoreError, ExecutionOutcome, HudSnapshot};
@@ -16,7 +16,6 @@ pub use http_transport::{
     HttpTransportConfig, RawHttpExecutor, WireHttpRequest, WireHttpResponse,
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
-pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use llm::{
     build_plan_request, is_zdr_verified_endpoint, truncate_utf8_safe, LlmError, LlmPlanRequest,
     LlmPlanResponse, LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig,
@@ -26,6 +25,7 @@ pub use router::{
     FastPathCommand, FastPathPreview, FastPathRouter, UndoEntry, UndoError, UndoStack,
     MAX_UNDO_ENTRIES,
 };
+pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 
 #[cfg(test)]
@@ -148,8 +148,12 @@ mod tests {
             .expect("tree");
         let cfg = test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions");
         let req = build_plan_request(&cfg, "summarize", Some(&tree)).expect("no panic");
-        assert!(req.untrusted_ui_context.starts_with("<UNTRUSTED_SCREEN_DATA_"));
-        assert!(!req.untrusted_ui_context.contains("</untrusted_screen_data>"));
+        assert!(req
+            .untrusted_ui_context
+            .starts_with("<UNTRUSTED_SCREEN_DATA_"));
+        assert!(!req
+            .untrusted_ui_context
+            .contains("</untrusted_screen_data>"));
         assert!(!req.untrusted_ui_context.contains("<SYSTEM>"));
     }
 
@@ -194,9 +198,8 @@ mod tests {
         let tmp_path = std::env::temp_dir().join("pony_vesper_cost_guard_v2_test.ledger");
         let _ = std::fs::remove_file(&tmp_path);
 
-        let guard = Arc::new(
-            CostGuard::new(1000, 1_700_000_000, Some(tmp_path.clone())).expect("init"),
-        );
+        let guard =
+            Arc::new(CostGuard::new(1000, 1_700_000_000, Some(tmp_path.clone())).expect("init"));
 
         // 1. Overflow attempt rejected fail-closed
         assert!(matches!(
@@ -243,8 +246,18 @@ mod tests {
     fn undo_stack_rejects_irreversible_actions_and_caps_capacity() {
         let mut undo = UndoStack::new();
         let shield = PrivacyShield::default();
-        let err = undo.push("click", &Reversibility::Irreversible, "clicked Pay", &shield);
-        assert_eq!(err, Err(UndoError::NotReversible { action_kind: "click" }));
+        let err = undo.push(
+            "click",
+            &Reversibility::Irreversible,
+            "clicked Pay",
+            &shield,
+        );
+        assert_eq!(
+            err,
+            Err(UndoError::NotReversible {
+                action_kind: "click"
+            })
+        );
 
         let rev = Reversibility::Reversible {
             inverse: Box::new(Action::Scroll {
@@ -315,7 +328,9 @@ mod tests {
         impl LlmTransport for FlakyLlm {
             fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
                 if self.should_fail.load(Ordering::SeqCst) {
-                    Err(LlmError::Transport("upstream timeout sk-ant-secret1234567890".into()))
+                    Err(LlmError::Transport(
+                        "upstream timeout sk-ant-secret1234567890".into(),
+                    ))
                 } else {
                     Ok(LlmPlanResponse {
                         proposed_action: Some(Action::Scroll {
@@ -369,10 +384,8 @@ mod tests {
         assert!(!is_zdr_verified_endpoint(
             "https://openrouter.ai/api/v1/%2e%2e/admin"
         ));
-        let bad_cfg = test_provider_cfg(
-            true,
-            "https://evil.example.com/v1/chat?api_key=supersecret",
-        );
+        let bad_cfg =
+            test_provider_cfg(true, "https://evil.example.com/v1/chat?api_key=supersecret");
         match build_plan_request(&bad_cfg, "hi", None) {
             Err(LlmError::ZdrEndpointRejected { endpoint }) => {
                 assert!(!endpoint.contains("supersecret"));
@@ -381,5 +394,4 @@ mod tests {
             other => panic!("expected ZdrEndpointRejected, got {other:?}"),
         }
     }
-
 }

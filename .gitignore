@@ -30,3 +30,6 @@ dist-ssr
 .direnv
 result
 __pycache__/
+
+# 临时产物边界（.meta/gates/scratch-hygiene.sh 看守）
+.scratch/

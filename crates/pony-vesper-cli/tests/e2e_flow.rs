@@ -18,8 +18,8 @@ use pony_vesper_core::{
     ProviderConfig,
 };
 use pony_vesper_mcp::{
-    parse_json, JsonValue,
-    McpServer, ERR_CONFIRMATION_UNAVAILABLE, ERR_MCP_SELF_APPROVAL_FORBIDDEN, ERR_PRIVACY_BLOCKED,
+    parse_json, JsonValue, McpServer, ERR_CONFIRMATION_UNAVAILABLE,
+    ERR_MCP_SELF_APPROVAL_FORBIDDEN, ERR_PRIVACY_BLOCKED,
 };
 use pony_vesper_platform::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter, TrayStatus};
 use pony_vesper_safety::{
@@ -162,7 +162,9 @@ fn e2e_headless_mcp_stdio_enforces_safety_privacy_and_jsonl_purity() {
     );
 
     let mut out = Vec::new();
-    assert!(server.serve_stdio(script.as_bytes(), &mut out, || 2_000).is_ok());
+    assert!(server
+        .serve_stdio(script.as_bytes(), &mut out, || 2_000)
+        .is_ok());
 
     let out_str = match String::from_utf8(out) {
         Ok(s) => s,
@@ -173,8 +175,14 @@ fn e2e_headless_mcp_stdio_enforces_safety_privacy_and_jsonl_purity() {
     for l in &lines {
         assert!(parse_json(l).is_ok(), "non-JSON line on stdout: {l}");
     }
-    assert_eq!(json_error_code(lines[1]), Some(ERR_MCP_SELF_APPROVAL_FORBIDDEN));
-    assert_eq!(json_error_code(lines[2]), Some(ERR_CONFIRMATION_UNAVAILABLE));
+    assert_eq!(
+        json_error_code(lines[1]),
+        Some(ERR_MCP_SELF_APPROVAL_FORBIDDEN)
+    );
+    assert_eq!(
+        json_error_code(lines[2]),
+        Some(ERR_CONFIRMATION_UNAVAILABLE)
+    );
 
     // PrivacyShield blocks sensitive password manager window over MCP too.
     platform.set_window_identity(WindowIdentity {
@@ -271,7 +279,10 @@ fn e2e_real_pony_vesper_mcp_binary_blackbox_acceptance() {
     );
 
     // Frame id=4: open_app over headless MCP must be fail-closed (-32003)
-    assert_eq!(json_error_code(lines[3]), Some(ERR_CONFIRMATION_UNAVAILABLE));
+    assert_eq!(
+        json_error_code(lines[3]),
+        Some(ERR_CONFIRMATION_UNAVAILABLE)
+    );
 
     // Frame id=5: ping still healthy
     let ping_val = parse_json(lines[4]).unwrap_or_else(|e| panic!("parse ping: {e}"));

@@ -5,18 +5,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use pony_vesper_safety::{
-    DiagLevel, DiagnosticsSink,
-    ApprovedAction, PrivacyError, PrivacyShield, ScreenshotBuffer, TargetContext, WindowIdentity,
+    ApprovedAction, DiagLevel, DiagnosticsSink, PrivacyError, PrivacyShield, ScreenshotBuffer,
+    TargetContext, WindowIdentity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformError {
     PrivacyBlocked(PrivacyError),
     InterruptedStaleGeneration { expected: u64, current: u64 },
-    ContextChangedBeforeExecution {
-        expected: String,
-        actual: String,
-    },
+    ContextChangedBeforeExecution { expected: String, actual: String },
     OverlayUnavailable(String),
     Io(String),
 }

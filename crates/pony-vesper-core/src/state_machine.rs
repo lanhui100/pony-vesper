@@ -8,13 +8,22 @@ pub const MAX_TOCTOU_RETRIES: u8 = 2;
 pub enum AgentState {
     Idle,
     Listening,
-    Planning { retries: u8 },
-    Confirming { token_id: String, expires_at_secs: u64 },
-    Executing { generation_id: u64 },
+    Planning {
+        retries: u8,
+    },
+    Confirming {
+        token_id: String,
+        expires_at_secs: u64,
+    },
+    Executing {
+        generation_id: u64,
+    },
     Paused,
     Interrupted,
     Done,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,14 +32,25 @@ pub enum AgentEvent {
     StartPlanning,
     PlanRetryOnToctou,
     PlanTimeout,
-    PlanFailed { reason: String },
-    RequireConfirmation { token_id: String, expires_at_secs: u64 },
-    ConfirmationApproved { generation_id: u64 },
+    PlanFailed {
+        reason: String,
+    },
+    RequireConfirmation {
+        token_id: String,
+        expires_at_secs: u64,
+    },
+    ConfirmationApproved {
+        generation_id: u64,
+    },
     ConfirmationRejected,
     ConfirmationTimeout,
-    StartExecuting { generation_id: u64 },
+    StartExecuting {
+        generation_id: u64,
+    },
     ExecutionComplete,
-    ExecutionFailed { reason: String },
+    ExecutionFailed {
+        reason: String,
+    },
     HumanPause,
     Resume,
     HumanInterrupt,
@@ -111,16 +131,21 @@ pub fn transition(state: &AgentState, event: AgentEvent) -> Result<AgentState, T
             token_id,
             expires_at_secs,
         }),
-        (AgentState::Planning { .. } | AgentState::Listening, AgentEvent::StartExecuting { generation_id }) => {
-            Ok(AgentState::Executing { generation_id })
-        }
+        (
+            AgentState::Planning { .. } | AgentState::Listening,
+            AgentEvent::StartExecuting { generation_id },
+        ) => Ok(AgentState::Executing { generation_id }),
         (AgentState::Confirming { .. }, AgentEvent::ConfirmationApproved { generation_id }) => {
             Ok(AgentState::Executing { generation_id })
         }
-        (AgentState::Confirming { .. }, AgentEvent::ConfirmationRejected) => Ok(AgentState::Interrupted),
-        (AgentState::Confirming { .. }, AgentEvent::ConfirmationTimeout) => Ok(AgentState::Failed {
-            reason: "confirmation timed out (fail-closed)".into(),
-        }),
+        (AgentState::Confirming { .. }, AgentEvent::ConfirmationRejected) => {
+            Ok(AgentState::Interrupted)
+        }
+        (AgentState::Confirming { .. }, AgentEvent::ConfirmationTimeout) => {
+            Ok(AgentState::Failed {
+                reason: "confirmation timed out (fail-closed)".into(),
+            })
+        }
         (AgentState::Executing { .. }, AgentEvent::ExecutionComplete) => Ok(AgentState::Done),
         (
             AgentState::Executing { .. } | AgentState::Confirming { .. },

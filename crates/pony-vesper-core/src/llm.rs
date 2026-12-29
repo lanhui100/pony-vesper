@@ -211,9 +211,7 @@ fn format_untrusted_ui_context(tree: &UiTreeSnapshot, tag_nonce: &str) -> String
     // Truncate FIRST on UTF-8 char boundary, THEN escape so escape sequences are never split.
     let truncated = truncate_utf8_safe(&raw, MAX_UNTRUSTED_UI_BYTES);
     let escaped = escape_untrusted_text(truncated);
-    format!(
-        "<UNTRUSTED_SCREEN_DATA_{tag_nonce}>\n{escaped}\n</UNTRUSTED_SCREEN_DATA_{tag_nonce}>"
-    )
+    format!("<UNTRUSTED_SCREEN_DATA_{tag_nonce}>\n{escaped}\n</UNTRUSTED_SCREEN_DATA_{tag_nonce}>")
 }
 
 pub trait LlmTransport: Send + Sync {

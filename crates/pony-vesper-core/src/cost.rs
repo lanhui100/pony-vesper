@@ -98,14 +98,24 @@ impl Drop for CostReservation {
                     None
                 }
             } else {
-                self.diagnostics.emit(DiagLevel::Error, "pony-vesper-core", "CostReservation drop failed: ledger lock poisoned");
+                self.diagnostics.emit(
+                    DiagLevel::Error,
+                    "pony-vesper-core",
+                    "CostReservation drop failed: ledger lock poisoned",
+                );
                 None
             };
 
-            if let (Some((utc_day, spent_micros)), Some(ref path)) = (to_persist, &self.persist_path) {
+            if let (Some((utc_day, spent_micros)), Some(ref path)) =
+                (to_persist, &self.persist_path)
+            {
                 let _io_guard = self.persist_lock.lock();
                 if let Err(err) = save_ledger_atomic(path, utc_day, spent_micros) {
-                    self.diagnostics.emit(DiagLevel::Error, "pony-vesper-core", &format!("CostReservation drop persist failed: {err}"));
+                    self.diagnostics.emit(
+                        DiagLevel::Error,
+                        "pony-vesper-core",
+                        &format!("CostReservation drop persist failed: {err}"),
+                    );
                 }
             }
         }
@@ -172,14 +182,13 @@ impl CostGuard {
             st.reserved_micros = 0;
         }
 
-        let committed_plus_reserved = st
-            .spent_micros
-            .checked_add(st.reserved_micros)
-            .ok_or(CostError::DailyBudgetExceeded {
+        let committed_plus_reserved = st.spent_micros.checked_add(st.reserved_micros).ok_or(
+            CostError::DailyBudgetExceeded {
                 daily_limit_micros: self.daily_limit_micros,
                 committed_plus_reserved_micros: u64::MAX,
                 requested_micros: estimated_max_micros,
-            })?;
+            },
+        )?;
 
         let projected = committed_plus_reserved
             .checked_add(estimated_max_micros)
@@ -223,7 +232,9 @@ impl CostGuard {
             let charge = actual_micros.unwrap_or(reservation.reserved_micros);
 
             if st.utc_day == reservation.utc_day {
-                st.reserved_micros = st.reserved_micros.saturating_sub(reservation.reserved_micros);
+                st.reserved_micros = st
+                    .reserved_micros
+                    .saturating_sub(reservation.reserved_micros);
                 st.spent_micros = st.spent_micros.saturating_add(charge);
             }
 
@@ -236,7 +247,10 @@ impl CostGuard {
         };
 
         if let Some(ref path) = self.persist_path {
-            let _io_guard = self.persist_lock.lock().map_err(|_| CostError::LockPoisoned)?;
+            let _io_guard = self
+                .persist_lock
+                .lock()
+                .map_err(|_| CostError::LockPoisoned)?;
             save_ledger_atomic(path, snap.utc_day, snap.spent_micros)?;
         }
 
@@ -248,7 +262,9 @@ impl CostGuard {
         reservation.settled = true;
         let mut st = self.state.lock().map_err(|_| CostError::LockPoisoned)?;
         if st.utc_day == reservation.utc_day {
-            st.reserved_micros = st.reserved_micros.saturating_sub(reservation.reserved_micros);
+            st.reserved_micros = st
+                .reserved_micros
+                .saturating_sub(reservation.reserved_micros);
         }
         Ok(())
     }

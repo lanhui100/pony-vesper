@@ -8,8 +8,8 @@ pub use driver::{
     CaptureHideGuard, ExecutionReceipt, InputGuard, ObservedInputEvent, OverlayWindowExt,
     PlatformDriver, PlatformError, TrayAdapter, TrayStatus, UiNode, UiTreeSnapshot,
 };
-pub use native::{detect_os_backend_from, overlay_policy_for, NativeOverlayPolicy, OsBackendKind};
 pub use mock::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter};
+pub use native::{detect_os_backend_from, overlay_policy_for, NativeOverlayPolicy, OsBackendKind};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -31,19 +31,23 @@ mod tests {
         let gen0 = driver.current_generation();
         let tag = driver.synthetic_event_tag();
 
-        assert!(!driver.handle_observed_input(ObservedInputEvent::MouseMoved {
-            x: 50,
-            y: 50,
-            tag: Some(tag),
-        }));
+        assert!(
+            !driver.handle_observed_input(ObservedInputEvent::MouseMoved {
+                x: 50,
+                y: 50,
+                tag: Some(tag),
+            })
+        );
         assert_eq!(driver.current_generation(), gen0);
 
         // Wrong/forged tag is treated as genuine human interrupt
-        assert!(driver.handle_observed_input(ObservedInputEvent::MouseMoved {
-            x: 55,
-            y: 55,
-            tag: Some(tag.wrapping_add(1)),
-        }));
+        assert!(
+            driver.handle_observed_input(ObservedInputEvent::MouseMoved {
+                x: 55,
+                y: 55,
+                tag: Some(tag.wrapping_add(1)),
+            })
+        );
         assert_eq!(driver.current_generation(), gen0 + 1);
     }
 
@@ -167,8 +171,8 @@ mod tests {
 
     #[test]
     fn input_guard_retries_release_on_drop_when_release_now_fails() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use pony_vesper_safety::{ApprovedAction, TargetContext, WindowIdentity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct FailOnceDriver {
             inner: MockPlatformDriver,
@@ -192,7 +196,10 @@ mod tests {
             ) -> Result<ScreenshotBuffer, PlatformError> {
                 self.inner.capture_screenshot(privacy, overlay)
             }
-            fn read_ui_tree(&self, privacy: &PrivacyShield) -> Result<UiTreeSnapshot, PlatformError> {
+            fn read_ui_tree(
+                &self,
+                privacy: &PrivacyShield,
+            ) -> Result<UiTreeSnapshot, PlatformError> {
                 self.inner.read_ui_tree(privacy)
             }
             fn execute(
@@ -229,5 +236,4 @@ mod tests {
         // Drop must retry once after release_now() failed.
         assert_eq!(drv.calls.load(Ordering::SeqCst), 2);
     }
-
 }

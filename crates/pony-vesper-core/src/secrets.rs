@@ -7,11 +7,11 @@
 //!   file creation (`create_new(true)` / `O_CREAT|O_EXCL`), `0o700` on directory, atomic
 //!   `.tmp.<pid>.<seq>` + `sync_all` + `rename`, and cleans up temp files on any error.
 
+use pony_vesper_safety::{generate_random_bytes_32, hex_encode, Redacted};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use pony_vesper_safety::{generate_random_bytes_32, hex_encode, Redacted};
 
 use crate::llm::LlmProviderKind;
 
@@ -260,7 +260,9 @@ mod tests {
         let store = FileSecretStore::new(dir.clone());
         let key = SecretKeyId::LlmApiKey(LlmProviderKind::OpenRouter);
 
-        assert!(store.set(&key, &Redacted::new("sk-or-secret-xyz".into())).is_ok());
+        assert!(store
+            .set(&key, &Redacted::new("sk-or-secret-xyz".into()))
+            .is_ok());
         let loaded = match store.get(&key) {
             Ok(Some(v)) => v,
             other => panic!("expected stored secret, got {other:?}"),
@@ -310,7 +312,9 @@ mod tests {
     fn memory_secret_store_trims_whitespace_treats_empty_as_none_and_redacts_debug() {
         let store = MemorySecretStore::new();
         let key = SecretKeyId::LlmApiKey(LlmProviderKind::OpenRouter);
-        assert!(store.set(&key, &Redacted::new("  sk-or-test-123  \n".into())).is_ok());
+        assert!(store
+            .set(&key, &Redacted::new("  sk-or-test-123  \n".into()))
+            .is_ok());
 
         let loaded = store.get(&key);
         match loaded {
@@ -319,11 +323,21 @@ mod tests {
         }
 
         let dbg = format!("{store:?}");
-        assert!(!dbg.contains("sk-or-test-123"), "Debug output must redact secrets");
+        assert!(
+            !dbg.contains("sk-or-test-123"),
+            "Debug output must redact secrets"
+        );
 
         // Whitespace-only write behaves identically to FileSecretStore (None).
         assert!(store.set(&key, &Redacted::new("   \t\n".into())).is_ok());
-        assert_eq!(store.get(&key).ok().flatten().map(|v| v.expose().to_string()), None);
+        assert_eq!(
+            store
+                .get(&key)
+                .ok()
+                .flatten()
+                .map(|v| v.expose().to_string()),
+            None
+        );
 
         assert!(matches!(
             store.get(&SecretKeyId::Custom("../bad".into())),

@@ -122,11 +122,17 @@ pub fn encode_wire_request(
         format!("{}\n\n{}", req.user_goal, req.untrusted_ui_context)
     };
 
-    let mut headers = vec![("Content-Type".into(), Redacted::new("application/json".into()))];
+    let mut headers = vec![(
+        "Content-Type".into(),
+        Redacted::new("application/json".into()),
+    )];
     let body_json = match provider.kind {
         LlmProviderKind::Anthropic => {
             headers.push(("x-api-key".into(), provider.api_key.clone()));
-            headers.push(("anthropic-version".into(), Redacted::new("2023-06-01".into())));
+            headers.push((
+                "anthropic-version".into(),
+                Redacted::new("2023-06-01".into()),
+            ));
             let cache_block = if req.prompt_caching {
                 r#","cache_control":{"type":"ephemeral"}"#
             } else {
@@ -216,9 +222,9 @@ pub fn validate_http_response(
 pub fn parse_assistant_reply_text(body: &str) -> Result<String, LlmError> {
     let root = parse_json(body)
         .map_err(|e| LlmError::Transport(format!("invalid upstream JSON response: {e}")))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| LlmError::Transport("upstream response root must be a JSON object".into()))?;
+    let obj = root.as_object().ok_or_else(|| {
+        LlmError::Transport("upstream response root must be a JSON object".into())
+    })?;
 
     // 1. OpenAI / OpenRouter Chat Completions: choices[0].message.content
     if let Some(content) = obj
@@ -287,10 +293,13 @@ impl<E: RawHttpExecutor> HttpLlmTransport<E> {
 impl<E: RawHttpExecutor> LlmTransport for HttpLlmTransport<E> {
     fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
         let wire = encode_wire_request(&self.provider, req)?;
-        let resp = self.executor.post_json(&wire, &self.http_cfg).map_err(|e| match e {
-            LlmError::Transport(m) => LlmError::Transport(self.privacy.redact_text(&m)),
-            other => other,
-        })?;
+        let resp = self
+            .executor
+            .post_json(&wire, &self.http_cfg)
+            .map_err(|e| match e {
+                LlmError::Transport(m) => LlmError::Transport(self.privacy.redact_text(&m)),
+                other => other,
+            })?;
         validate_http_response(&resp, self.http_cfg.max_response_bytes)?;
         let reply = parse_assistant_reply_text(&resp.body)?;
         Ok(LlmPlanResponse {

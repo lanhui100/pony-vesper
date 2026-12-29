@@ -383,8 +383,14 @@ impl McpServer {
                         JsonValue::Object(nobj)
                     })
                     .collect();
-                obj.insert("untrusted_source".into(), JsonValue::Bool(tree.untrusted_source));
-                obj.insert("window_title".into(), JsonValue::String(tree.context.window_title));
+                obj.insert(
+                    "untrusted_source".into(),
+                    JsonValue::Bool(tree.untrusted_source),
+                );
+                obj.insert(
+                    "window_title".into(),
+                    JsonValue::String(tree.context.window_title),
+                );
                 obj.insert("nodes".into(), JsonValue::Array(nodes));
                 JsonRpcResponse::ok(id, JsonValue::Object(obj))
             }
@@ -411,7 +417,10 @@ impl McpServer {
         match self.engine.snapshot(now_utc_secs) {
             Ok(snap) => {
                 let mut obj = BTreeMap::new();
-                obj.insert("state".into(), JsonValue::String(format!("{:?}", snap.state)));
+                obj.insert(
+                    "state".into(),
+                    JsonValue::String(format!("{:?}", snap.state)),
+                );
                 obj.insert("last_reply".into(), JsonValue::String(snap.last_reply));
                 obj.insert(
                     "spent_micros".into(),
@@ -516,7 +525,10 @@ impl McpServer {
         ) {
             Ok(snap) => {
                 let mut obj = BTreeMap::new();
-                obj.insert("state".into(), JsonValue::String(format!("{:?}", snap.state)));
+                obj.insert(
+                    "state".into(),
+                    JsonValue::String(format!("{:?}", snap.state)),
+                );
                 obj.insert("reply".into(), JsonValue::String(snap.last_reply));
                 JsonRpcResponse::ok(id, JsonValue::Object(obj))
             }
@@ -524,11 +536,7 @@ impl McpServer {
         }
     }
 
-    fn tool_interrupt(
-        &self,
-        id: JsonRpcId,
-        args: &BTreeMap<String, JsonValue>,
-    ) -> JsonRpcResponse {
+    fn tool_interrupt(&self, id: JsonRpcId, args: &BTreeMap<String, JsonValue>) -> JsonRpcResponse {
         if let Some(unknown) = first_unknown_key(args, &[]) {
             return JsonRpcResponse::err(
                 id,
@@ -655,33 +663,54 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
     match kind {
         "screenshot" => {
             if let Some(u) = first_unknown_key(args, &["kind"]) {
-                return Err(ParamParseError(format!("unknown field for screenshot: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for screenshot: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             Ok(Action::Screenshot)
         }
         "read_ui_tree" => {
             if let Some(u) = first_unknown_key(args, &["kind"]) {
-                return Err(ParamParseError(format!("unknown field for read_ui_tree: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for read_ui_tree: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             Ok(Action::ReadUiTree)
         }
         "click" => {
             if let Some(u) = first_unknown_key(args, &["kind", "x", "y", "button"]) {
-                return Err(ParamParseError(format!("unknown field for click: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for click: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let x = get_i32(args, "x")?;
             let y = get_i32(args, "y")?;
-            let button = match args.get("button").and_then(JsonValue::as_str).unwrap_or("left") {
+            let button = match args
+                .get("button")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("left")
+            {
                 "left" => MouseButton::Left,
                 "right" => MouseButton::Right,
                 "middle" => MouseButton::Middle,
-                other => return Err(ParamParseError(format!("invalid mouse button: {}", truncate_safe(other, 32)))),
+                other => {
+                    return Err(ParamParseError(format!(
+                        "invalid mouse button: {}",
+                        truncate_safe(other, 32)
+                    )))
+                }
             };
             Ok(Action::Click { x, y, button })
         }
         "type_text" => {
             if let Some(u) = first_unknown_key(args, &["kind", "text"]) {
-                return Err(ParamParseError(format!("unknown field for type_text: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for type_text: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let text = args
                 .get("text")
@@ -696,7 +725,10 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
         }
         "press_key" => {
             if let Some(u) = first_unknown_key(args, &["kind", "key", "modifiers"]) {
-                return Err(ParamParseError(format!("unknown field for press_key: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for press_key: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let key = args
                 .get("key")
@@ -713,7 +745,10 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
         }
         "scroll" => {
             if let Some(u) = first_unknown_key(args, &["kind", "delta_x", "delta_y"]) {
-                return Err(ParamParseError(format!("unknown field for scroll: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for scroll: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let delta_x = get_i32(args, "delta_x")?;
             let delta_y = get_i32(args, "delta_y")?;
@@ -721,7 +756,10 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
         }
         "open_app" => {
             if let Some(u) = first_unknown_key(args, &["kind", "app_id"]) {
-                return Err(ParamParseError(format!("unknown field for open_app: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for open_app: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let app_id = args
                 .get("app_id")
@@ -736,7 +774,10 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
         }
         "run_command" => {
             if let Some(u) = first_unknown_key(args, &["kind", "program", "args"]) {
-                return Err(ParamParseError(format!("unknown field for run_command: {}", truncate_safe(u, 64))));
+                return Err(ParamParseError(format!(
+                    "unknown field for run_command: {}",
+                    truncate_safe(u, 64)
+                )));
             }
             let program = args
                 .get("program")
@@ -751,7 +792,10 @@ fn parse_action_from_args(args: &BTreeMap<String, JsonValue>) -> Result<Action, 
                 args: argv,
             })
         }
-        other => Err(ParamParseError(format!("unsupported action kind: {}", truncate_safe(other, 64)))),
+        other => Err(ParamParseError(format!(
+            "unsupported action kind: {}",
+            truncate_safe(other, 64)
+        ))),
     }
 }
 
@@ -771,7 +815,9 @@ fn parse_string_array_opt(val: Option<&JsonValue>) -> Result<Vec<String>, ParamP
         .as_array()
         .ok_or_else(|| "expected array of strings".to_string())?;
     if arr.len() > MAX_ARG_COUNT {
-        return Err(ParamParseError(format!("array exceeds max {MAX_ARG_COUNT} items")));
+        return Err(ParamParseError(format!(
+            "array exceeds max {MAX_ARG_COUNT} items"
+        )));
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -834,10 +880,20 @@ fn map_core_error(
         CoreError::Platform(PlatformError::PrivacyBlocked(reason)) => JsonRpcResponse::err(
             id,
             ERR_PRIVACY_BLOCKED,
-            format!("PRIVACY_BLOCKED: {}", sanitize_external_msg(&reason.to_string(), privacy)),
+            format!(
+                "PRIVACY_BLOCKED: {}",
+                sanitize_external_msg(&reason.to_string(), privacy)
+            ),
         ),
         other => {
-            diagnostics.emit(DiagLevel::Error, "pony-vesper-mcp", &format!("internal core error: {}", privacy.redact_text(&format!("{other:?}"))));
+            diagnostics.emit(
+                DiagLevel::Error,
+                "pony-vesper-mcp",
+                &format!(
+                    "internal core error: {}",
+                    privacy.redact_text(&format!("{other:?}"))
+                ),
+            );
             JsonRpcResponse::err(id, ERR_INTERNAL, "internal core error")
         }
     }
@@ -847,7 +903,9 @@ fn map_core_error(
 mod tests {
     use super::*;
     use crate::json::{parse_json, MAX_JSON_DEPTH};
-    use pony_vesper_core::{CostGuard, LlmPlanResponse, LlmProviderKind, MockLlmTransport, ProviderConfig};
+    use pony_vesper_core::{
+        CostGuard, LlmPlanResponse, LlmProviderKind, MockLlmTransport, ProviderConfig,
+    };
     use pony_vesper_platform::MockPlatformDriver;
     use pony_vesper_safety::{PrivacyShield, Redacted, SafetyGate, WindowIdentity};
 
@@ -855,8 +913,14 @@ mod tests {
         let platform = Arc::new(MockPlatformDriver::new());
         let gate = Arc::new(SafetyGate::new("mcp-test", has_interactive_ui, 30));
         let privacy = Arc::new(PrivacyShield::default());
-        let cost = Arc::new(CostGuard::new(1_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")));
-        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse { assistant_reply: "planned reply".into(), proposed_action: None, actual_cost_micros: Some(0) }));
+        let cost = Arc::new(
+            CostGuard::new(1_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "planned reply".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+        }));
         let engine = Arc::new(AgentEngine::new(
             gate,
             privacy,
@@ -879,7 +943,10 @@ mod tests {
     #[test]
     fn json_parser_rejects_deep_nesting_duplicate_keys_and_surrogates() {
         let deep = "[".repeat(MAX_JSON_DEPTH + 2) + &"]".repeat(MAX_JSON_DEPTH + 2);
-        assert_eq!(parse_json(&deep), Err(crate::json::JsonError::DepthExceeded));
+        assert_eq!(
+            parse_json(&deep),
+            Err(crate::json::JsonError::DepthExceeded)
+        );
 
         let dup = r#"{"confirm":false,"confirm":true}"#;
         assert!(matches!(
@@ -990,10 +1057,11 @@ mod tests {
     #[test]
     fn tools_list_includes_mcp_input_schema_for_every_tool() {
         let (server, _platform) = make_server(false);
-        let resp = match server.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 1_000) {
-            Some(r) => r,
-            None => panic!("expected response"),
-        };
+        let resp =
+            match server.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 1_000) {
+                Some(r) => r,
+                None => panic!("expected response"),
+            };
         let tools = resp
             .result
             .as_ref()
@@ -1003,12 +1071,17 @@ mod tests {
             .unwrap_or_else(|| panic!("missing tools array"));
         assert_eq!(tools.len(), 5);
         for t in tools {
-            let obj = t.as_object().unwrap_or_else(|| panic!("tool must be object"));
+            let obj = t
+                .as_object()
+                .unwrap_or_else(|| panic!("tool must be object"));
             let schema = obj
                 .get("inputSchema")
                 .and_then(JsonValue::as_object)
                 .unwrap_or_else(|| panic!("tool missing inputSchema: {obj:?}"));
-            assert_eq!(schema.get("type").and_then(JsonValue::as_str), Some("object"));
+            assert_eq!(
+                schema.get("type").and_then(JsonValue::as_str),
+                Some("object")
+            );
         }
     }
 
@@ -1056,7 +1129,11 @@ mod tests {
             Err(e) => panic!("invalid utf8: {e}"),
         };
         let lines: Vec<&str> = out_str.lines().collect();
-        assert_eq!(lines.len(), 2, "expected error for giant frame + ok for ping");
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected error for giant frame + ok for ping"
+        );
         assert!(lines[0].contains("-32600"));
         assert!(lines[1].contains(r#""id":77"#));
         assert!(lines[1].contains(r#""result":{}"#));
@@ -1073,23 +1150,22 @@ mod tests {
         );
         let mut out = Vec::new();
         let mut ticks = 0u64;
-        let res = server.serve_stdio_with_shutdown(
-            input.as_bytes(),
-            &mut out,
-            &shutdown,
-            || {
-                ticks += 1;
-                if ticks == 1 {
-                    // Cancel right as frame 1 is processed; frame 2 must not be dispatched.
-                    shutdown_cb.cancel();
-                }
-                1_000 + ticks
-            },
-        );
+        let res = server.serve_stdio_with_shutdown(input.as_bytes(), &mut out, &shutdown, || {
+            ticks += 1;
+            if ticks == 1 {
+                // Cancel right as frame 1 is processed; frame 2 must not be dispatched.
+                shutdown_cb.cancel();
+            }
+            1_000 + ticks
+        });
         assert!(res.is_ok());
         let text = String::from_utf8(out).unwrap_or_else(|e| panic!("utf8: {e}"));
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 1, "frame 1 should complete and frame 2 must be skipped: {lines:?}");
+        assert_eq!(
+            lines.len(),
+            1,
+            "frame 1 should complete and frame 2 must be skipped: {lines:?}"
+        );
         assert!(lines[0].contains("\"id\":1"));
     }
 }

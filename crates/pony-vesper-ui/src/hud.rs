@@ -7,7 +7,8 @@ use std::sync::Arc;
 use pony_vesper_core::{AgentEngine, AgentState, CoreError, HudSnapshot};
 use pony_vesper_platform::{OverlayWindowExt, PlatformError, TrayAdapter, TrayStatus};
 use pony_vesper_safety::{
-    DiagLevel, DiagnosticsSink, NoopDiagnosticsSink,ApprovalChannel, TriggerSource};
+    ApprovalChannel, DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, TriggerSource,
+};
 use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
 use crate::overlay::OverlayCanvasModel;
@@ -157,9 +158,11 @@ impl UiController {
         raw_partial: &str,
         now_utc_secs: u64,
     ) -> Result<HudViewModel, UiError> {
-        let act = self
-            .voice
-            .on_partial_transcript(raw_partial, now_utc_secs, self.engine.privacy_shield());
+        let act = self.voice.on_partial_transcript(
+            raw_partial,
+            now_utc_secs,
+            self.engine.privacy_shield(),
+        );
         if let VoiceAction::PreviewOnly(preview) = act {
             let _ = self.engine.handle_partial_transcript(&preview);
         }
@@ -185,7 +188,11 @@ impl UiController {
                             let safe_reply =
                                 self.engine.privacy_shield().redact_text(&snap.last_reply);
                             if let Err(err) = self.tts.speak(&safe_reply) {
-                                self.diagnostics.emit(DiagLevel::Warn, "pony-vesper-ui", &format!("TTS speak failed: {err}"));
+                                self.diagnostics.emit(
+                                    DiagLevel::Warn,
+                                    "pony-vesper-ui",
+                                    &format!("TTS speak failed: {err}"),
+                                );
                             }
                         }
                         self.sync_tray_and_overlay(&snap);
@@ -299,7 +306,11 @@ impl UiController {
         if let Ok(snap) = self.engine.snapshot(now_utc_secs) {
             self.sync_tray_and_overlay(&snap);
         } else if let Err(err) = self.overlay_window.set_click_through(!self.settings_open) {
-            self.diagnostics.emit(DiagLevel::Warn, "pony-vesper-ui", &format!("fallback click_through restore failed: {err}"));
+            self.diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-ui",
+                &format!("fallback click_through restore failed: {err}"),
+            );
         }
     }
 
@@ -313,14 +324,22 @@ impl UiController {
             AgentState::Paused | AgentState::Failed { .. } => TrayStatus::Paused,
         };
         if let Err(err) = self.tray.set_status(tray_status) {
-            self.diagnostics.emit(DiagLevel::Warn, "pony-vesper-ui", &format!("tray.set_status failed: {err}"));
+            self.diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-ui",
+                &format!("tray.set_status failed: {err}"),
+            );
         }
 
         // When a confirmation card or settings panel is open, disable click-through
         // so the human can click Approve/Reject out-of-band; otherwise restore click-through.
         let interactive = snap.pending_confirmation.is_some() || self.settings_open;
         if let Err(err) = self.overlay_window.set_click_through(!interactive) {
-            self.diagnostics.emit(DiagLevel::Warn, "pony-vesper-ui", &format!("overlay.set_click_through({}) failed: {err}", !interactive));
+            self.diagnostics.emit(
+                DiagLevel::Warn,
+                "pony-vesper-ui",
+                &format!("overlay.set_click_through({}) failed: {err}", !interactive),
+            );
         }
     }
 

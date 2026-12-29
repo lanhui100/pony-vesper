@@ -6,7 +6,6 @@ pub(crate) mod privacy;
 pub(crate) mod runtime;
 
 pub use crypto::{generate_random_bytes_32, hex_encode, hmac_sha256, sha256};
-pub use runtime::{DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, ShutdownToken};
 pub use gate::{
     Action, ApprovalChannel, ApprovedAction, ConfirmationToken, GateDecision, MouseButton,
     Reversibility, RiskLevel, SafetyError, SafetyGate, TargetContext, TriggerSource,
@@ -15,6 +14,7 @@ pub use gate::{
 pub use privacy::{
     luhn_valid, PixelRect, PrivacyError, PrivacyShield, Redacted, ScreenshotBuffer, WindowIdentity,
 };
+pub use runtime::{DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, ShutdownToken};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -174,19 +174,34 @@ mod tests {
         );
         // 2. Voice ASR cannot approve HighRisk
         assert_eq!(
-            gate.approve_with_token(&token.token_id, &ctx, ApprovalChannel::VoiceTranscript, 1005),
+            gate.approve_with_token(
+                &token.token_id,
+                &ctx,
+                ApprovalChannel::VoiceTranscript,
+                1005
+            ),
             Err(SafetyError::VoiceApprovalForbidden)
         );
 
         // 3. Valid Out-of-Band UI approval succeeds once
         let approved = gate
-            .approve_with_token(&token.token_id, &ctx, ApprovalChannel::OutOfBandUiClick, 1010)
+            .approve_with_token(
+                &token.token_id,
+                &ctx,
+                ApprovalChannel::OutOfBandUiClick,
+                1010,
+            )
             .expect("valid OOB click should approve");
         assert_eq!(approved.risk(), RiskLevel::HighRisk);
 
         // 4. Replay of same token fails
         assert_eq!(
-            gate.approve_with_token(&token.token_id, &ctx, ApprovalChannel::OutOfBandUiClick, 1011),
+            gate.approve_with_token(
+                &token.token_id,
+                &ctx,
+                ApprovalChannel::OutOfBandUiClick,
+                1011
+            ),
             Err(SafetyError::InvalidOrUnknownToken)
         );
 
@@ -244,7 +259,12 @@ mod tests {
         };
 
         assert_eq!(
-            gate.approve_with_token(&token.token_id, &ctx, ApprovalChannel::OutOfBandUiClick, 116),
+            gate.approve_with_token(
+                &token.token_id,
+                &ctx,
+                ApprovalChannel::OutOfBandUiClick,
+                116
+            ),
             Err(SafetyError::TokenExpired)
         );
     }
@@ -572,5 +592,4 @@ mod tests {
             );
         }
     }
-
 }

@@ -93,7 +93,10 @@ impl fmt::Display for PrivacyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExcludedSensitiveProcess { reason } => {
-                write!(f, "privacy shield blocked excluded sensitive process: {reason}")
+                write!(
+                    f,
+                    "privacy shield blocked excluded sensitive process: {reason}"
+                )
             }
             Self::InvalidScreenshotBuffer { expected, actual } => {
                 write!(
@@ -102,7 +105,10 @@ impl fmt::Display for PrivacyError {
                 )
             }
             Self::InvalidMaskRegion => {
-                write!(f, "privacy shield fail-closed: invalid mask region coordinates")
+                write!(
+                    f,
+                    "privacy shield fail-closed: invalid mask region coordinates"
+                )
             }
         }
     }
@@ -205,7 +211,10 @@ impl PrivacyShield {
 
     /// Irreversibly black-out all `sensitive_regions` in an RGBA screenshot buffer.
     /// Fail-closed if buffer length or coordinates are malformed.
-    pub fn redact_screenshot(&self, mut buf: ScreenshotBuffer) -> Result<ScreenshotBuffer, PrivacyError> {
+    pub fn redact_screenshot(
+        &self,
+        mut buf: ScreenshotBuffer,
+    ) -> Result<ScreenshotBuffer, PrivacyError> {
         let expected = (buf.width as usize)
             .checked_mul(buf.height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -219,8 +228,14 @@ impl PrivacyShield {
         }
 
         for rect in &buf.sensitive_regions {
-            let x_end = rect.x.checked_add(rect.width).ok_or(PrivacyError::InvalidMaskRegion)?;
-            let y_end = rect.y.checked_add(rect.height).ok_or(PrivacyError::InvalidMaskRegion)?;
+            let x_end = rect
+                .x
+                .checked_add(rect.width)
+                .ok_or(PrivacyError::InvalidMaskRegion)?;
+            let y_end = rect
+                .y
+                .checked_add(rect.height)
+                .ok_or(PrivacyError::InvalidMaskRegion)?;
             let clamped_x_end = x_end.min(buf.width);
             let clamped_y_end = y_end.min(buf.height);
             if rect.x >= buf.width || rect.y >= buf.height {
@@ -229,7 +244,7 @@ impl PrivacyShield {
             for y in rect.y..clamped_y_end {
                 for x in rect.x..clamped_x_end {
                     let idx = ((y as usize) * (buf.width as usize) + (x as usize)) * 4;
-                    buf.rgba[idx] = 0;     // R
+                    buf.rgba[idx] = 0; // R
                     buf.rgba[idx + 1] = 0; // G
                     buf.rgba[idx + 2] = 0; // B
                     buf.rgba[idx + 3] = 255; // Opaque black
@@ -335,7 +350,9 @@ fn redact_bearer_and_api_keys(input: &str) -> String {
         let at_word_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if at_word_boundary
             && i + 7 <= bytes.len()
-            && input[i..].get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+            && input[i..]
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
             && matches!(bytes[i + 6], b' ' | b'\t')
         {
             let mut token_start = i + 6;
@@ -424,8 +441,8 @@ fn redact_luhn_cards(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        let at_digit_start = bytes[i].is_ascii_digit()
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        let at_digit_start =
+            bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
 
         if at_digit_start {
             let mut j = i;

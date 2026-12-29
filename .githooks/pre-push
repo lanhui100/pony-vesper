@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# 中继层（10 秒级）门禁：推送前只抓「本地秒级能判、CI 前能提前止损」的缺陷。
+# 本层不重复本地层（pre-commit 暂存区 ADR 门）与远端层（CI 测试矩阵）。
+set -u
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+
+fail=0
+if command -v cargo >/dev/null 2>&1 && cargo fmt --version >/dev/null 2>&1; then
+  if ! cargo fmt --all -- --check; then
+    printf '[pre-push] rustfmt 不一致 → 跑 cargo fmt --all 后重推\n' >&2
+    fail=1
+  fi
+else
+  printf '[pre-push] 跳过格式检查：本机 cargo/rustfmt 不可用（CI 仍会跑）\n' >&2
+fi
+
+if [ -f .meta/gates/ci-verify.sh ]; then
+  bash .meta/gates/ci-verify.sh || fail=1
+else
+  printf '[pre-push] 拒绝：缺失 .meta/gates/ci-verify.sh（门禁不可判定 = fail-closed）\n' >&2
+  fail=1
+fi
+
+exit "$fail"

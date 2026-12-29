@@ -154,11 +154,7 @@ impl VoiceController {
 
     /// Handles a finalized ASR transcript.
     /// Always tags dispatched commands with `TriggerSource::VoiceFinal`.
-    pub fn on_final_transcript(
-        &mut self,
-        raw_text: &str,
-        now_utc_secs: u64,
-    ) -> VoiceAction {
+    pub fn on_final_transcript(&mut self, raw_text: &str, now_utc_secs: u64) -> VoiceAction {
         if self.state == VoiceState::Muted {
             return VoiceAction::Ignored;
         }
@@ -227,7 +223,8 @@ fn extract_after_wake_word<'a>(text: &'a str, wake_word: &str) -> Option<&'a str
             let word = &text[s..idx];
             if word.eq_ignore_ascii_case(&wake_lower) {
                 let rest = text[idx..].trim_start_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ',' | ':' | ';' | '!' | '?' | '.' | '，' | '：')
+                    c.is_whitespace()
+                        || matches!(c, ',' | ':' | ';' | '!' | '?' | '.' | '，' | '：')
                 });
                 return Some(rest.trim());
             }
@@ -380,8 +377,14 @@ mod tests {
         let platform = Arc::new(MockPlatformDriver::new());
         let gate = Arc::new(SafetyGate::new("voice-test", true, 30));
         let privacy = Arc::new(PrivacyShield::default());
-        let cost = Arc::new(CostGuard::new(1_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")));
-        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse { assistant_reply: "ok".into(), proposed_action: None, actual_cost_micros: Some(0) }));
+        let cost = Arc::new(
+            CostGuard::new(1_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            proposed_action: None,
+            actual_cost_micros: Some(0),
+        }));
         let engine = AgentEngine::new(
             gate,
             privacy,

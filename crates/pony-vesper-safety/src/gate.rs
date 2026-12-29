@@ -304,10 +304,10 @@ impl SafetyGate {
         if ctx.is_password_field {
             match action {
                 Action::TypeText { .. } => return RiskLevel::HardBlocked,
-                Action::PressKey { key, modifiers } => {
-                    if !is_allowed_password_field_key(key, modifiers) {
-                        return RiskLevel::HardBlocked;
-                    }
+                Action::PressKey { key, modifiers }
+                    if !is_allowed_password_field_key(key, modifiers) =>
+                {
+                    return RiskLevel::HardBlocked;
                 }
                 _ => {}
             }
@@ -387,14 +387,16 @@ impl SafetyGate {
         }
 
         match risk {
-            RiskLevel::ReadOnly | RiskLevel::LowRisk => Ok(GateDecision::Approved(ApprovedAction {
-                reversibility: action.reversibility(),
-                action,
-                risk,
-                target_pid: ctx.pid,
-                window_id: ctx.window_id,
-                ui_state_hash: ctx.ui_state_hash.clone(),
-            })),
+            RiskLevel::ReadOnly | RiskLevel::LowRisk => {
+                Ok(GateDecision::Approved(ApprovedAction {
+                    reversibility: action.reversibility(),
+                    action,
+                    risk,
+                    target_pid: ctx.pid,
+                    window_id: ctx.window_id,
+                    ui_state_hash: ctx.ui_state_hash.clone(),
+                }))
+            }
             RiskLevel::HighRisk => {
                 if !self.has_interactive_ui {
                     return Err(SafetyError::ConfirmationRequiredUnavailable {
@@ -475,7 +477,8 @@ impl SafetyGate {
                 .pending
                 .lock()
                 .map_err(|_| SafetyError::InternalLockPoisoned)?;
-            map.remove(token_id).ok_or(SafetyError::InvalidOrUnknownToken)?
+            map.remove(token_id)
+                .ok_or(SafetyError::InvalidOrUnknownToken)?
         };
 
         if now_secs >= entry.expires_at_secs {
@@ -569,8 +572,8 @@ fn is_terminal_process(process_path: &str) -> bool {
     let stem = base.strip_suffix(".exe").unwrap_or(base);
 
     const EXACT_OR_INTERPRETER: &[&str] = &[
-        "sh", "bash", "zsh", "fish", "dash", "cmd", "wt", "vim", "nvim", "emacs", "tmux",
-        "screen", "node", "ruby", "perl", "code", "cursor", "xterm", "mintty", "kitty", "warp",
+        "sh", "bash", "zsh", "fish", "dash", "cmd", "wt", "vim", "nvim", "emacs", "tmux", "screen",
+        "node", "ruby", "perl", "code", "cursor", "xterm", "mintty", "kitty", "warp",
     ];
     if EXACT_OR_INTERPRETER.contains(&stem) || stem.starts_with("python") {
         return true;
@@ -621,8 +624,21 @@ fn is_high_risk_ui_control(role: Option<&str>, label: Option<&str>) -> bool {
     let Some(lbl) = label else { return false };
     let ll = lbl.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
-        "delete", "remove", "erase", "pay", "checkout", "purchase", "confirm order", "send",
-        "transfer", "wire", "删除", "付款", "支付", "发送", "转账",
+        "delete",
+        "remove",
+        "erase",
+        "pay",
+        "checkout",
+        "purchase",
+        "confirm order",
+        "send",
+        "transfer",
+        "wire",
+        "删除",
+        "付款",
+        "支付",
+        "发送",
+        "转账",
     ];
     KEYWORDS.iter().any(|kw| ll.contains(kw))
 }
@@ -630,7 +646,14 @@ fn is_high_risk_ui_control(role: Option<&str>, label: Option<&str>) -> bool {
 fn is_sensitive_window_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
-        "checkout", "payment", "compose", "delete", "system settings", "sudo", "支付", "删除",
+        "checkout",
+        "payment",
+        "compose",
+        "delete",
+        "system settings",
+        "sudo",
+        "支付",
+        "删除",
     ];
     KEYWORDS.iter().any(|kw| lower.contains(kw))
 }

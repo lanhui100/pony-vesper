@@ -17,13 +17,13 @@ pub enum SettingsError {
 impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BudgetOutOfRange => write!(
-                f,
-                "daily budget must be between $0.01 and $100.00"
-            ),
+            Self::BudgetOutOfRange => write!(f, "daily budget must be between $0.01 and $100.00"),
             Self::InvalidWakeWord => write!(f, "wake word must be 2..=32 ASCII/Unicode word chars"),
             Self::EndpointNotZdrVerified => {
-                write!(f, "endpoint URL is not ZDR-verified while ZDR mode is enabled")
+                write!(
+                    f,
+                    "endpoint URL is not ZDR-verified while ZDR mode is enabled"
+                )
             }
         }
     }
@@ -54,7 +54,10 @@ pub struct SettingsViewModel {
 }
 
 impl SettingsViewModel {
-    pub fn from_masked(draft: SettingsDraft, raw_key_hint_len: usize) -> Result<Self, SettingsError> {
+    pub fn from_masked(
+        draft: SettingsDraft,
+        raw_key_hint_len: usize,
+    ) -> Result<Self, SettingsError> {
         validate_draft(&draft)?;
         let api_key_masked = if raw_key_hint_len == 0 {
             "(not configured)".to_string()
@@ -105,8 +108,12 @@ fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
 mod tests {
     use super::*;
     use crate::hud::{format_microdollars, HudCommand, UiController};
-    use pony_vesper_core::{AgentEngine, CostGuard, LlmPlanResponse, LlmProviderKind, MockLlmTransport, ProviderConfig};
-    use pony_vesper_platform::{MockOverlayWindow, MockPlatformDriver, MockTrayAdapter, TrayStatus};
+    use pony_vesper_core::{
+        AgentEngine, CostGuard, LlmPlanResponse, LlmProviderKind, MockLlmTransport, ProviderConfig,
+    };
+    use pony_vesper_platform::{
+        MockOverlayWindow, MockPlatformDriver, MockTrayAdapter, TrayStatus,
+    };
     use pony_vesper_safety::{Action, PrivacyShield, Redacted, SafetyGate, TriggerSource};
     use pony_vesper_voice::{MockTts, VoiceConfig, VoiceController};
     use std::sync::Arc;
@@ -148,8 +155,7 @@ mod tests {
         let gate = Arc::new(SafetyGate::new("ui-test", true, 30));
         let privacy = Arc::new(PrivacyShield::default());
         let cost = Arc::new(
-            CostGuard::new(5_000_000, 1_000, None)
-                .unwrap_or_else(|e| panic!("cost init: {e:?}")),
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
         );
         let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
             assistant_reply: "Running command".into(),
@@ -181,20 +187,19 @@ mod tests {
         let tts = Arc::new(MockTts::default());
         let voice = VoiceController::new(VoiceConfig::default());
 
-        let mut ui = match UiController::new(
-            engine.clone(),
-            voice,
-            tts,
-            overlay.clone(),
-            tray.clone(),
-        ) {
-            Ok(c) => c,
-            Err(e) => panic!("ui init: {e}"),
-        };
+        let mut ui =
+            match UiController::new(engine.clone(), voice, tts, overlay.clone(), tray.clone()) {
+                Ok(c) => c,
+                Err(e) => panic!("ui init: {e}"),
+            };
 
         // Initially click-through is enabled and overlay is non-activating.
-        assert!(overlay.click_through.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(overlay.non_activating.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(overlay
+            .click_through
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert!(overlay
+            .non_activating
+            .load(std::sync::atomic::Ordering::SeqCst));
 
         // Trigger a HighRisk action -> confirmation card appears, click-through turns OFF.
         let _ = engine.evaluate_and_execute(
@@ -210,7 +215,9 @@ mod tests {
             Err(e) => panic!("refresh failed: {e}"),
         };
         assert_eq!(vm.state_label, "Awaiting Confirmation");
-        assert!(!overlay.click_through.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!overlay
+            .click_through
+            .load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(tray.current_status(), TrayStatus::Working);
 
         let token_id = match vm.pending_confirmation {
@@ -225,7 +232,9 @@ mod tests {
         };
         assert_eq!(vm2.state_label, "Done");
         assert!(vm2.pending_confirmation.is_none());
-        assert!(overlay.click_through.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(overlay
+            .click_through
+            .load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(tray.current_status(), TrayStatus::Idle);
     }
 
@@ -235,8 +244,7 @@ mod tests {
         let gate = Arc::new(SafetyGate::new("ui-err-test", true, 5));
         let privacy = Arc::new(PrivacyShield::default());
         let cost = Arc::new(
-            CostGuard::new(5_000_000, 1_000, None)
-                .unwrap_or_else(|e| panic!("cost init: {e:?}")),
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost init: {e:?}")),
         );
         let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
             assistant_reply: "Here is key sk-ant-verysecret1234567890".into(),
@@ -264,24 +272,14 @@ mod tests {
         let tts = Arc::new(MockTts::default());
         let voice = VoiceController::new(VoiceConfig::default());
 
-        let mut ui = UiController::new(
-            engine.clone(),
-            voice,
-            tts.clone(),
-            overlay.clone(),
-            tray,
-        )
-        .unwrap_or_else(|e| panic!("ui init: {e}"));
+        let mut ui = UiController::new(engine.clone(), voice, tts.clone(), overlay.clone(), tray)
+            .unwrap_or_else(|e| panic!("ui init: {e}"));
 
         // P1-10: TTS spoken reply must be redacted.
         let _ = ui
             .on_voice_final("Hey Vesper, tell me status", 1_000)
             .unwrap_or_else(|e| panic!("voice final: {e}"));
-        let spoken = tts
-            .spoken
-            .lock()
-            .map(|g| g.join(" "))
-            .unwrap_or_default();
+        let spoken = tts.spoken.lock().map(|g| g.join(" ")).unwrap_or_default();
         assert!(!spoken.contains("verysecret1234567890"));
 
         // P1-3: HighRisk confirmation expires -> approval returns Err AND restores click_through = true.
@@ -294,7 +292,9 @@ mod tests {
             2_000,
         );
         let vm = ui.refresh(2_001).unwrap_or_else(|e| panic!("refresh: {e}"));
-        assert!(!overlay.click_through.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!overlay
+            .click_through
+            .load(std::sync::atomic::Ordering::SeqCst));
         let token_id = vm
             .pending_confirmation
             .map(|c| c.token_id)
@@ -304,9 +304,10 @@ mod tests {
         let err = ui.handle_command(HudCommand::ApproveConfirmation { token_id }, 2_006);
         assert!(err.is_err());
         assert!(
-            overlay.click_through.load(std::sync::atomic::Ordering::SeqCst),
+            overlay
+                .click_through
+                .load(std::sync::atomic::Ordering::SeqCst),
             "click_through must be restored after confirmation approval failure"
         );
     }
-
 }

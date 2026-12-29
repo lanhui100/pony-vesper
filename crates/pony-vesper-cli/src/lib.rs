@@ -199,10 +199,7 @@ pub fn run_mcp<R: BufRead, W: Write>(
 ///
 /// Note: hosts expecting out-of-band confirmation cards in HUD mode should set
 /// `config.has_interactive_ui = true` (default is `false` for fail-closed headless safety).
-pub fn build_hud_controller(
-    config: &AppConfig,
-    now_secs: u64,
-) -> Result<UiController, AppError> {
+pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiController, AppError> {
     let engine = build_engine(config, now_secs)?;
     let voice = VoiceController::new(config.voice.clone());
     let tts = Arc::new(MockTts::default());
@@ -257,13 +254,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliMode, Ap
     match iter.next().as_deref() {
         None | Some("--hud") => {
             if let Some(extra) = iter.next() {
-                return Err(AppError::InvalidArgs(format!("unexpected argument: {extra}")));
+                return Err(AppError::InvalidArgs(format!(
+                    "unexpected argument: {extra}"
+                )));
             }
             Ok(CliMode::Hud)
         }
         Some("--mcp") => {
             if let Some(extra) = iter.next() {
-                return Err(AppError::InvalidArgs(format!("unexpected argument: {extra}")));
+                return Err(AppError::InvalidArgs(format!(
+                    "unexpected argument: {extra}"
+                )));
             }
             Ok(CliMode::Mcp)
         }
