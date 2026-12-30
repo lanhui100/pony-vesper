@@ -360,7 +360,7 @@ impl UiController {
         } else {
             0
         };
-        if pct >= 18 && self.voice.state() != VoiceState::Muted {
+        if pct >= 18 && self.voice.is_active_listening() {
             self.tts.stop();
         }
         self.mic_rms_percent = pct;
@@ -744,20 +744,24 @@ impl UiController {
                         let _ = self.handle_command(HudCommand::ToggleMute, now_utc_secs);
                     }
                     MicMode::ToggleTap => {
-                        if self.voice.is_active_listening() {
+                        if self.voice.state() == VoiceState::Muted {
+                            self.step_status = "Mic is muted (unmute first)".to_string();
+                        } else if self.voice.is_active_listening() {
                             self.voice.force_sleep();
                             self.heard_line_redacted.clear();
                             self.step_status = "Mic idle (tap to talk)".to_string();
-                        } else {
+                        } else if self.voice.force_wake(now_utc_secs) {
                             self.tts.stop();
-                            self.voice.force_wake(now_utc_secs);
                             self.step_status = "Listening (tap to stop)".to_string();
                         }
                     }
                     MicMode::HoldToTalk => {
-                        self.tts.stop();
-                        self.voice.force_wake(now_utc_secs);
-                        self.step_status = "Push-to-talk active...".to_string();
+                        if self.voice.force_wake(now_utc_secs) {
+                            self.tts.stop();
+                            self.step_status = "Push-to-talk active...".to_string();
+                        } else {
+                            self.step_status = "Mic is muted (unmute first)".to_string();
+                        }
                     }
                 },
                 GlobalHotkeyEvent::EmergencyAbort => {
@@ -947,10 +951,11 @@ impl UiController {
                     .overlay_window
                     .set_dock_position(self.dock_position.as_u8())
                 {
+                    let safe = self.redact_text(&err.to_string());
                     self.diagnostics.emit(
                         DiagLevel::Warn,
                         "pony-vesper-ui",
-                        &format!("overlay.set_dock_position failed: {err}"),
+                        &format!("overlay.set_dock_position failed: {safe}"),
                     );
                 }
                 self.refresh(now_utc_secs)
@@ -971,7 +976,11 @@ impl UiController {
             HudCommand::SteerGoal(msg) => {
                 self.engine.steer_active_goal(&msg);
                 let safe_msg = self.redact_text(msg.trim());
-                let preview: String = safe_msg.chars().take(48).collect();
+                let preview: String = safe_msg
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
                 self.step_status = if preview.is_empty() {
                     "Steered".to_string()
                 } else {
@@ -993,7 +1002,8 @@ impl UiController {
                 self.refresh(now_utc_secs)
             }
             HudCommand::ReleasePushToTalk => {
-                if self.settings.mic_mode == MicMode::HoldToTalk {
+                if self.settings.mic_mode == MicMode::HoldToTalk && self.voice.is_active_listening()
+                {
                     self.voice.force_sleep();
                     self.heard_line_redacted.clear();
                     self.step_status = "Push-to-talk released".to_string();
@@ -1222,7 +1232,7 @@ impl UiController {
             hud_visible: self.hud_visible,
             mic_rms_percent: self.mic_rms_percent,
             heard_line_redacted: self.heard_line_redacted.clone(),
-            is_watching: self.engine.is_watching(),
+            is_watching: self.engine.watch_status(now_utc_secs).is_some(),
             watch_badge: self.engine.watch_status(now_utc_secs),
         }
     }

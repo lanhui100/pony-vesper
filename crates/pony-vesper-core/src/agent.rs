@@ -789,18 +789,16 @@ impl AgentEngine {
                                 .to_string(),
                         ),
                         crate::shortcuts::ParsedWatchIntent::ScreenChanged => {
-                            let baseline_dhash = match self
+                            let buf = self
                                 .platform
                                 .capture_screenshot(&self.privacy, None)
-                            {
-                                Ok(buf) => crate::vision::compute_frame_dhash(&buf).unwrap_or(0),
-                                Err(PlatformError::PrivacyBlocked(pe)) => {
-                                    return Err(CoreError::Platform(PlatformError::PrivacyBlocked(
-                                        pe,
-                                    )));
-                                }
-                                Err(_) => 0,
-                            };
+                                .map_err(CoreError::Platform)?;
+                            let baseline_dhash = crate::vision::compute_frame_dhash(&buf)
+                                .map_err(|_| {
+                                    CoreError::Platform(PlatformError::Io(
+                                        "failed to compute baseline screen hash".into(),
+                                    ))
+                                })?;
                             (
                                 crate::watch::WatchCondition::ScreenChanged { baseline_dhash },
                                 "Watching locally ($0) — I'll notify you as soon as the screen changes."

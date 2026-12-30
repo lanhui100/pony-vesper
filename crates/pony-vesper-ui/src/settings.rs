@@ -1135,11 +1135,29 @@ mod tests {
             )
             .is_err());
 
-        // 4) Full-duplex barge-in silences TTS without bumping run_epoch.
+        // 4) Muted state is preserved on VoiceCapture hotkey in ToggleTap/HoldToTalk.
+        let _ = ui
+            .handle_command(HudCommand::ToggleMute, 1_007)
+            .unwrap_or_else(|e| panic!("mute: {e}"));
+        assert_eq!(ui.voice_state(), VoiceState::Muted);
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_007);
+        assert_eq!(ui.voice_state(), VoiceState::Muted);
+        let _ = ui
+            .handle_command(HudCommand::ToggleMute, 1_007)
+            .unwrap_or_else(|e| panic!("unmute: {e}"));
+
+        // 4b) Full-duplex barge-in ignores Sleeping ambient noise, silences TTS when ActiveListening without bumping run_epoch.
         let epoch_before = ui.begin_run_epoch();
         tts.speak("Reading long response")
             .unwrap_or_else(|e| panic!("speak: {e}"));
         assert!(!tts.stopped.load(Ordering::SeqCst));
+        ui.set_mic_rms_level(0.30);
+        assert!(!tts.stopped.load(Ordering::SeqCst));
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_007);
+        tts.speak("Reading active response")
+            .unwrap_or_else(|e| panic!("speak2: {e}"));
         ui.set_mic_rms_level(0.30);
         assert!(tts.stopped.load(Ordering::SeqCst));
         assert!(ui.is_run_epoch_current(epoch_before));

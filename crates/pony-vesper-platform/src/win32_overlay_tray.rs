@@ -195,7 +195,7 @@ mod win32_impl {
     const _: () = assert!(size_of::<DockRect>() == 16);
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
-    const SWP_NOSIZE_NOZORDER_NOACTIVATE: u32 = 0x0001 | 0x0004 | 0x0010;
+    const SWP_NOSIZE_NOZORDER_NOACTIVATE: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
 
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<NotifyIconDataW>() == 976);
@@ -400,10 +400,17 @@ mod win32_impl {
                 bottom: 72,
             };
             // SAFETY: `rect` is a valid stack-allocated RECT; `GetSystemMetrics` takes plain integer constants.
-            let (sw, sh) = unsafe {
-                let _ = GetWindowRect(hwnd, &mut rect);
-                (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+            let (rect_ok, sw, sh) = unsafe {
+                let ok = GetWindowRect(hwnd, &mut rect) != 0;
+                (
+                    ok,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                )
             };
+            if !rect_ok || sw <= 0 || sh <= 0 {
+                return Ok(());
+            }
             let win_w = rect.right.saturating_sub(rect.left).max(200);
             let win_h = rect.bottom.saturating_sub(rect.top).max(48);
             let (x, y) = super::compute_dock_origin(dock_code, sw, sh, win_w, win_h, 16);
