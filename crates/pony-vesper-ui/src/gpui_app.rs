@@ -15,7 +15,7 @@ use gpui::{
 use pony_vesper_safety::{Redacted, ShutdownToken};
 
 use crate::hud::{
-    ChatRole, DockPosition, HudCommand, HudPanelMode, HudViewModel, OnboardingStep, UiController,
+    ChatRole, DockPosition, HudBarTone, HudCommand, HudPanelMode, HudViewModel, OnboardingStep, UiController,
 };
 use crate::settings::{MicMode, SettingsDraft, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS};
 
@@ -203,6 +203,7 @@ impl PonyVesperHudView {
             .and_then(|mut c| c.refresh(now_utc_secs()).ok())
             .unwrap_or(HudViewModel {
                 state_label: "Idle",
+                bar_tone: HudBarTone::Neutral,
                 voice_muted: false,
                 voice_status_redacted: "Voice Idle".into(),
                 settings_open: false,
@@ -227,6 +228,7 @@ impl PonyVesperHudView {
                 step_status: String::new(),
                 has_paused_goal: false,
                 is_running_goal: false,
+                thinking_harder: false,
                 active_annotations: Vec::new(),
                 panel_mode: HudPanelMode::CollapsedPill,
                 dock_position: DockPosition::TopCenter,
@@ -237,6 +239,8 @@ impl PonyVesperHudView {
                 heard_line_redacted: String::new(),
                 is_watching: false,
                 watch_badge: None,
+                guide_step_index: None,
+                guide_step_total: 0,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 

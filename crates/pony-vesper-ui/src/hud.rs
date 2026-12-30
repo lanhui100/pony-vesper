@@ -18,7 +18,7 @@ use pony_vesper_safety::{
 };
 use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
-use crate::overlay::OverlayCanvasModel;
+use crate::overlay::{adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand, OverlayCanvasModel, OverlayRect};
 use crate::settings::{
     MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
 };
@@ -134,6 +134,18 @@ impl DockPosition {
 }
 
 /// Active presentation mode of the floating HUD.
+/// Semantic whole-bar tint for peripheral status awareness:
+/// - `Neutral`: idle / listening / working normally
+/// - `Amber`: waiting for human confirmation or paused for user answer
+/// - `Red`: error / failure state
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudBarTone {
+    #[default]
+    Neutral,
+    Amber,
+    Red,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudPanelMode {
     CollapsedPill,
@@ -172,6 +184,8 @@ pub struct ConfirmationCardModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudViewModel {
     pub state_label: &'static str,
+    /// Whole-bar semantic color tone (`Neutral` / `Amber` / `Red`).
+    pub bar_tone: HudBarTone,
     pub voice_muted: bool,
     pub voice_status_redacted: String,
     pub settings_open: bool,
@@ -203,6 +217,10 @@ pub struct HudViewModel {
     pub is_watching: bool,
     /// Rich redacted `WatchEye` badge details when a local monitor is active.
     pub watch_badge: Option<pony_vesper_core::WatchStatusSnapshot>,
+    /// Active `$0` Guide step index (0-based) when step-by-step guidance is active.
+    pub guide_step_index: Option<usize>,
+    /// Total steps in the active Guide session (`0` when inactive).
+    pub guide_step_total: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +239,17 @@ pub enum HudCommand {
     PauseGoal,
     SteerGoal(String),
     ClearAnnotations,
+    MoveAnnotation {
+        id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    DismissAnnotation {
+        id: u64,
+    },
+    GuideNext,
+    GuideBack,
+    GuideDone,
     CancelWatch,
     ReleasePushToTalk,
     ReloadShortcuts(String),
@@ -245,6 +274,8 @@ pub struct UiController {
     ink_overlay: Arc<dyn InkOverlayExt>,
     tray: Arc<dyn TrayAdapter>,
     overlay_canvas: OverlayCanvasModel,
+    guide_session: GuideSession,
+    last_error_active: bool,
     voice_status_redacted: String,
     step_status: String,
     thinking_harder: bool,
@@ -289,6 +320,8 @@ impl UiController {
             ink_overlay: Arc::new(NoopInkOverlay),
             tray,
             overlay_canvas: OverlayCanvasModel::new(),
+            guide_session: GuideSession::new(),
+            last_error_active: false,
             voice_status_redacted: "Voice Idle".into(),
             step_status: String::new(),
             thinking_harder: false,
@@ -337,6 +370,38 @@ impl UiController {
 
     pub fn overlay_canvas(&self) -> &OverlayCanvasModel {
         &self.overlay_canvas
+    }
+
+    /// Starts a `$0` local step-by-step Guide session (navigated via `next`/`back`/`done`)
+    /// and renders the first step on the click-through ink overlay.
+    pub fn start_guide_session(&mut self, steps: Vec<GuideAnnotation>) {
+        self.guide_session.start(steps);
+        if let Some(step) = self.guide_session.current_step().cloned() {
+            let total = self.guide_session.len();
+            self.step_status = format!("Guide 1/{total}: {}", self.redact_text(&step.label));
+            self.sync_annotations_to_ink(&[step]);
+        } else {
+            let _ = self.ink_overlay.clear();
+        }
+    }
+
+    /// Handles `$0` local guide/drawing voice commands before invoking the LLM.
+    fn try_handle_local_guide_command(&mut self, text: &str, now_utc_secs: u64) -> Option<Result<HudViewModel, UiError>> {
+        match parse_guide_voice_command(text)? {
+            GuideVoiceCommand::ClearDrawings => {
+                Some(self.handle_command(HudCommand::ClearAnnotations, now_utc_secs))
+            }
+            GuideVoiceCommand::Next if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideNext, now_utc_secs))
+            }
+            GuideVoiceCommand::Back if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideBack, now_utc_secs))
+            }
+            GuideVoiceCommand::Done if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideDone, now_utc_secs))
+            }
+            _ => None,
+        }
     }
 
     pub fn overlay_canvas_mut(&mut self) -> &mut OverlayCanvasModel {
@@ -485,6 +550,10 @@ impl UiController {
         self.heard_line_redacted.clear();
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
+                if self.try_handle_local_guide_command(&command, now_utc_secs).is_some() {
+                    return None;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, &command);
                 if !self.engine.is_running_goal()
                     && !self.worker_busy.load(Ordering::Acquire)
@@ -535,6 +604,7 @@ impl UiController {
                 window_title,
             } => {
                 self.thinking_harder = false;
+                self.last_error_active = false;
                 let safe_title = self.redact_text(window_title);
                 self.step_status = if safe_title.is_empty() {
                     format!("Step {step}/{max_steps}: observing screen...")
@@ -566,7 +636,27 @@ impl UiController {
             }
             AgentProgressEvent::AnnotationsUpdated(anns) => {
                 self.step_status = format!("Showing {} screen annotation(s)", anns.len());
-                self.sync_annotations_to_ink(anns);
+                let privacy = self.engine.privacy_shield();
+                for a in anns {
+                    let color = if a.color_hex != 0 {
+                        a.color_hex
+                    } else {
+                        adaptive_contrast_rgb(24, 24, 28)
+                    };
+                    self.overlay_canvas.push_persistent_with_kind(
+                        a.kind,
+                        OverlayRect {
+                            x: a.x,
+                            y: a.y,
+                            width: a.width,
+                            height: a.height,
+                        },
+                        &a.label,
+                        color,
+                        privacy,
+                    );
+                }
+                self.sync_overlay_canvas_to_ink();
             }
             AgentProgressEvent::Retrying { step, .. } => {
                 self.step_status = format!("Step {step}: retrying model...");
@@ -589,6 +679,7 @@ impl UiController {
             }
             AgentProgressEvent::Completed { steps_executed, .. } => {
                 self.thinking_harder = false;
+                self.last_error_active = false;
                 self.step_status = if *steps_executed > 0 {
                     format!("Done ({steps_executed} action(s))")
                 } else {
@@ -597,6 +688,7 @@ impl UiController {
             }
             AgentProgressEvent::Failed { reason } => {
                 self.thinking_harder = false;
+                self.last_error_active = true;
                 let safe_reason = self.redact_text(reason);
                 self.step_status = format!("Failed: {safe_reason}");
             }
@@ -634,6 +726,7 @@ impl UiController {
     ) -> Option<String> {
         match result {
             Ok(snap) => {
+                self.last_error_active = false;
                 if snap.pending_confirmation.is_some()
                     && self.panel_mode == HudPanelMode::CollapsedPill
                 {
@@ -649,6 +742,7 @@ impl UiController {
             }
             Err(err) => {
                 self.thinking_harder = false;
+                self.last_error_active = true;
                 let msg = self.engine.privacy_shield().redact_text(&err.to_string());
                 self.step_status = format!("Error: {msg}");
                 self.report_error("pony-vesper-core", &msg);
@@ -666,6 +760,10 @@ impl UiController {
     ) -> Result<HudViewModel, UiError> {
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
+                if let Some(res) = self.try_handle_local_guide_command(&command, now_utc_secs) {
+                    return res;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, &command);
                 match self.engine.handle_final_command(
                     &command,
@@ -715,16 +813,17 @@ impl UiController {
         let cmds: Vec<InkCommand> = anns
             .iter()
             .map(|a| {
-                let (kind, default_rgb) = match a.kind {
-                    AnnotationKind::HighlightBox => (InkShapeKind::HighlightRect, 0x3b82f6),
-                    AnnotationKind::Circle => (InkShapeKind::Circle, 0x10b981),
-                    AnnotationKind::Arrow => (InkShapeKind::Arrow, 0xf59e0b),
-                    AnnotationKind::Label => (InkShapeKind::HighlightRect, 0x8b5cf6),
+                let kind = match a.kind {
+                    AnnotationKind::HighlightBox => InkShapeKind::HighlightRect,
+                    AnnotationKind::Circle => InkShapeKind::Circle,
+                    AnnotationKind::Arrow => InkShapeKind::Arrow,
+                    AnnotationKind::Label => InkShapeKind::HighlightRect,
                 };
                 let color_rgb = if a.color_hex != 0 {
                     a.color_hex
                 } else {
-                    default_rgb
+                    // Default dark desktop assumption when pixel sample is unavailable; adaptive contrast picks white.
+                    adaptive_contrast_rgb(24, 24, 28)
                 };
                 InkCommand {
                     kind,
@@ -744,6 +843,31 @@ impl UiController {
                 &format!("ink_overlay.set_shapes failed: {err}"),
             );
         }
+    }
+
+    fn sync_overlay_canvas_to_ink(&self) {
+        let anns = self.overlay_canvas.annotations();
+        if anns.is_empty() {
+            let _ = self.ink_overlay.clear();
+            return;
+        }
+        let cmds: Vec<InkCommand> = anns
+            .iter()
+            .map(|a| InkCommand {
+                kind: match a.kind {
+                    AnnotationKind::HighlightBox | AnnotationKind::Label => InkShapeKind::HighlightRect,
+                    AnnotationKind::Circle => InkShapeKind::Circle,
+                    AnnotationKind::Arrow => InkShapeKind::Arrow,
+                },
+                x: a.rect.x,
+                y: a.rect.y,
+                width: a.rect.width,
+                height: a.rect.height,
+                color_rgb: a.color_rgb,
+                label: a.label_redacted.clone(),
+            })
+            .collect();
+        let _ = self.ink_overlay.set_shapes(&cmds);
     }
 
     /// Polls OS global hotkeys (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`) and
@@ -841,6 +965,10 @@ impl UiController {
                 if trimmed.is_empty() {
                     return Err(UiError::EmptyInput);
                 }
+                if let Some(res) = self.try_handle_local_guide_command(trimmed, now_utc_secs) {
+                    return res;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, trimmed);
                 match self.engine.handle_final_command(
                     trimmed,
@@ -880,6 +1008,7 @@ impl UiController {
                     now_utc_secs,
                 ) {
                     Ok(updated) => {
+                        self.last_error_active = false;
                         self.push_chat(ChatRole::System, "High-risk action approved.");
                         self.sync_tray_and_overlay(&updated);
                         Ok(self.build_view_model(updated, now_utc_secs))
@@ -893,6 +1022,7 @@ impl UiController {
             HudCommand::RejectConfirmation => {
                 match self.engine.reject_pending_confirmation(now_utc_secs) {
                     Ok(updated) => {
+                        self.last_error_active = false;
                         self.push_chat(ChatRole::System, "High-risk action rejected.");
                         self.sync_tray_and_overlay(&updated);
                         Ok(self.build_view_model(updated, now_utc_secs))
@@ -907,6 +1037,8 @@ impl UiController {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.engine.global_kill_switch();
                 self.thinking_harder = false;
+                self.last_error_active = false;
+                self.guide_session.clear();
                 self.tts.stop();
                 self.overlay_canvas.clear();
                 self.demo_annotations.clear();
@@ -930,6 +1062,7 @@ impl UiController {
             }
             HudCommand::ClearHistory => {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
+                self.last_error_active = false;
                 self.chat_history.clear();
                 self.heard_line_redacted.clear();
                 self.refresh(now_utc_secs)
@@ -984,10 +1117,16 @@ impl UiController {
                 self.refresh(now_utc_secs)
             }
             HudCommand::ResumePaused => {
-                if let Err(err) = self.engine.resume_paused_goal(now_utc_secs, |_| {}) {
-                    let msg = self.engine.privacy_shield().redact_text(&err.to_string());
-                    self.step_status = format!("Resume failed: {msg}");
-                    self.report_error("pony-vesper-core", &msg);
+                match self.engine.resume_paused_goal(now_utc_secs, |_| {}) {
+                    Ok(_) => {
+                        self.last_error_active = false;
+                    }
+                    Err(err) => {
+                        self.last_error_active = true;
+                        let msg = self.engine.privacy_shield().redact_text(&err.to_string());
+                        self.step_status = format!("Resume failed: {msg}");
+                        self.report_error("pony-vesper-core", &msg);
+                    }
                 }
                 self.refresh(now_utc_secs)
             }
@@ -1010,7 +1149,56 @@ impl UiController {
             HudCommand::ClearAnnotations => {
                 self.engine.clear_annotations();
                 self.demo_annotations.clear();
+                self.overlay_canvas.clear();
+                self.guide_session.clear();
                 let _ = self.ink_overlay.clear();
+                self.step_status = "Drawings cleared".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::MoveAnnotation { id, dx, dy } => {
+                if self.overlay_canvas.move_by(id, dx, dy) {
+                    self.sync_overlay_canvas_to_ink();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::DismissAnnotation { id } => {
+                if self.overlay_canvas.dismiss(id) {
+                    self.sync_overlay_canvas_to_ink();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideNext => {
+                if self.guide_session.advance() {
+                    if let Some(step) = self.guide_session.current_step().cloned() {
+                        let idx = self.guide_session.current_index().unwrap_or(0) + 1;
+                        let total = self.guide_session.len();
+                        self.step_status =
+                            format!("Guide {idx}/{total}: {}", self.redact_text(&step.label));
+                        self.sync_annotations_to_ink(&[step]);
+                    }
+                } else if self.guide_session.is_active() {
+                    self.guide_session.clear();
+                    let _ = self.ink_overlay.clear();
+                    self.step_status = "Guide completed".to_string();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideBack => {
+                if self.guide_session.back() {
+                    if let Some(step) = self.guide_session.current_step().cloned() {
+                        let idx = self.guide_session.current_index().unwrap_or(0) + 1;
+                        let total = self.guide_session.len();
+                        self.step_status =
+                            format!("Guide {idx}/{total}: {}", self.redact_text(&step.label));
+                        self.sync_annotations_to_ink(&[step]);
+                    }
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideDone => {
+                self.guide_session.clear();
+                let _ = self.ink_overlay.clear();
+                self.step_status = "Guide completed".to_string();
                 self.refresh(now_utc_secs)
             }
             HudCommand::CancelWatch => {
@@ -1213,8 +1401,19 @@ impl UiController {
             }
         });
 
+        let bar_tone = if matches!(snap.state, AgentState::Failed { .. }) || self.last_error_active {
+            HudBarTone::Red
+        } else if pending_confirmation.is_some()
+            || matches!(snap.state, AgentState::Confirming { .. } | AgentState::Paused)
+        {
+            HudBarTone::Amber
+        } else {
+            HudBarTone::Neutral
+        };
+
         HudViewModel {
             state_label,
+            bar_tone,
             voice_muted: self.voice.state() == VoiceState::Muted,
             voice_status_redacted: self.voice_status_redacted.clone(),
             settings_open: self.settings_open,
@@ -1252,6 +1451,8 @@ impl UiController {
             heard_line_redacted: self.heard_line_redacted.clone(),
             is_watching: self.engine.watch_status(now_utc_secs).is_some(),
             watch_badge: self.engine.watch_status(now_utc_secs),
+            guide_step_index: self.guide_session.current_index(),
+            guide_step_total: self.guide_session.len(),
         }
     }
 }

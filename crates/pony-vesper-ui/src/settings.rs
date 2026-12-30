@@ -1198,4 +1198,170 @@ mod tests {
             .unwrap_or_else(|e| panic!("reload shortcuts: {e}"));
         assert!(vm_reload.step_status.contains("Reloaded 1 shortcut(s)"));
     }
+
+    #[test]
+    fn v022_item2_amber_red_bar_tone_persistent_draggable_annotations_and_zero_cost_guide() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine.clone(),
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+
+        // 1) Neutral by default
+        let vm = ctrl.refresh(1000).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(vm.bar_tone, crate::HudBarTone::Neutral);
+
+        // 2) Red on failure, Neutral after GlobalInterrupt, Amber when waiting for confirmation
+        ctrl.apply_multistep_progress(&pony_vesper_core::AgentProgressEvent::Failed {
+            reason: "upstream error".into(),
+        });
+        assert_eq!(
+            ctrl.refresh(1001).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            crate::HudBarTone::Red
+        );
+        let vm_cleared = ctrl
+            .handle_command(HudCommand::GlobalInterrupt, 1002)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(vm_cleared.bar_tone, crate::HudBarTone::Neutral);
+        assert!(!vm_cleared.thinking_harder);
+
+        let _ = engine.evaluate_and_execute(
+            pony_vesper_safety::Action::RunCommand {
+                program: "ls".into(),
+                args: vec![],
+            },
+            pony_vesper_safety::TriggerSource::TextUi,
+            1002,
+        );
+        assert_eq!(
+            ctrl.refresh(1002).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            crate::HudBarTone::Amber
+        );
+        let _ = ctrl
+            .handle_command(HudCommand::RejectConfirmation, 1002)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            ctrl.refresh(1002).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            crate::HudBarTone::Neutral
+        );
+
+        // 3) Adaptive black/white contrast & persistent draggable/dismissible drawings (up to 100)
+        assert_eq!(crate::adaptive_contrast_rgb(250, 250, 250), 0x111111);
+        assert_eq!(crate::adaptive_contrast_rgb(15, 18, 24), 0xFFFFFF);
+        assert_eq!(crate::MAX_OVERLAY_ANNOTATIONS, 100);
+
+        let shield = pony_vesper_safety::PrivacyShield::default();
+        let id = ctrl.overlay_canvas_mut().push_persistent(
+            crate::OverlayRect {
+                x: 100,
+                y: 200,
+                width: 80,
+                height: 40,
+            },
+            "Click here",
+            0xFFFFFF,
+            &shield,
+        );
+        ctrl.overlay_canvas_mut().prune_expired(9_999_999_999);
+        assert_eq!(ctrl.overlay_canvas().annotations().len(), 1);
+
+        let _ = ctrl
+            .handle_command(HudCommand::MoveAnnotation { id, dx: 25, dy: -10 }, 1003)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.x, 125);
+        assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.y, 190);
+
+        let _ = ctrl
+            .handle_command(HudCommand::DismissAnnotation { id }, 1004)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ctrl.overlay_canvas().annotations().is_empty());
+
+        // 4) $0 local Guide navigation (next / back / done) and "clear the drawings"
+        ctrl.start_guide_session(vec![
+            pony_vesper_core::GuideAnnotation {
+                kind: pony_vesper_core::AnnotationKind::HighlightBox,
+                x: 10,
+                y: 20,
+                width: 50,
+                height: 30,
+                label: "Step 1".into(),
+                color_hex: 0,
+            },
+            pony_vesper_core::GuideAnnotation {
+                kind: pony_vesper_core::AnnotationKind::Arrow,
+                x: 80,
+                y: 90,
+                width: 50,
+                height: 30,
+                label: "Step 2".into(),
+                color_hex: 0,
+            },
+        ]);
+        let g1 = ctrl.refresh(1005).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g1.guide_step_index, Some(0));
+        assert_eq!(g1.guide_step_total, 2);
+
+        let g2 = ctrl
+            .handle_command(HudCommand::SubmitText("next".into()), 1006)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g2.guide_step_index, Some(1));
+        assert!(g2.step_status.contains("Guide 2/2"));
+
+        let g_back = ctrl
+            .handle_command(HudCommand::SubmitText("上一步".into()), 1007)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g_back.guide_step_index, Some(0));
+
+        let g_done = ctrl
+            .handle_command(HudCommand::SubmitText("done".into()), 1008)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g_done.guide_step_index, None);
+        assert_eq!(g_done.guide_step_total, 0);
+
+        let _ = ctrl.overlay_canvas_mut().push_persistent(
+            crate::OverlayRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            "Keep",
+            0xFFFFFF,
+            &shield,
+        );
+        let cleared = ctrl
+            .handle_command(HudCommand::SubmitText("clear the drawings".into()), 1009)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ctrl.overlay_canvas().annotations().is_empty());
+        assert_eq!(cleared.step_status, "Drawings cleared");
+    }
 }

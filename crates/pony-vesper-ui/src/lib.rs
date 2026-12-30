@@ -21,10 +21,13 @@ pub(crate) mod settings;
 pub mod gpui_app;
 
 pub use hud::{
-    ChatEntry, ChatRole, ConfirmationCardModel, DockPosition, HudCommand, HudPanelMode,
+    ChatEntry, ChatRole, ConfirmationCardModel, DockPosition, HudBarTone, HudCommand, HudPanelMode,
     HudViewModel, OnboardingStep, SettingsSavedCallback, UiController, UiError, MAX_CHAT_HISTORY,
 };
-pub use overlay::{OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS};
+pub use overlay::{
+    adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand,
+    OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS,
+};
 pub use settings::{
     MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
     MAX_VAD_END_GRACE_MS, MIN_VAD_END_GRACE_MS,

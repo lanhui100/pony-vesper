@@ -12,7 +12,7 @@ use crate::vision::EncodedVisionFrame;
 
 pub const MAX_UNTRUSTED_UI_BYTES: usize = 8_192;
 pub const MAX_BATCH_ACTIONS: usize = 4;
-pub const MAX_ANNOTATIONS_PER_TURN: usize = 12;
+pub const MAX_ANNOTATIONS_PER_TURN: usize = 100;
 pub const MAX_STEP_HISTORY_ENTRIES: usize = 10;
 
 /// Reasoning effort tier for planning requests (supports user adjustment and
