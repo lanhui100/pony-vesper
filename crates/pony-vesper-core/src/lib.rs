@@ -5,6 +5,7 @@ pub(crate) mod cost;
 pub(crate) mod http_transport;
 pub(crate) mod json;
 pub(crate) mod llm;
+pub(crate) mod memory;
 pub(crate) mod router;
 pub(crate) mod secrets;
 pub(crate) mod shortcuts;
@@ -42,6 +43,10 @@ pub use router::{
     MAX_UNDO_ENTRIES,
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
+pub use memory::{
+    MemoryEntry, MemoryOrigin, PersonalMemoryStore, MAX_MEMORY_TEXT_BYTES, MAX_MEMORY_UNDO,
+    MAX_PERSONAL_MEMORIES,
+};
 pub use skills::{
     parse_skill_voice_command, SavedSkill, SkillStore, SkillSuggestion, SkillVoiceCommand,
     MAX_SAVED_SKILLS, MAX_SKILL_ACTIONS, MAX_TRACKED_TASK_PATTERNS, SKILL_SUGGEST_THRESHOLD,
@@ -1490,5 +1495,43 @@ mod tests {
         assert_eq!(saved2.name, "scroll check");
         assert!(engine.delete_skill("scroll check"));
         assert_eq!(engine.saved_skills().len(), 1);
+    }
+
+    #[test]
+    fn v022_item6_opt_in_utterance_only_personal_memory_redacted_and_undoable() {
+        let mut store = PersonalMemoryStore::new();
+        let shield = PrivacyShield::default();
+        assert!(!store.is_enabled());
+        let e1 = store
+            .remember_utterance(
+                "My preferred editor is Zed and token sk-secret12345678901234567890",
+                1000,
+                &shield,
+            )
+            .expect("remember utterance");
+        assert_eq!(e1.origin, MemoryOrigin::UserUtterance);
+        assert!(!e1.text_redacted.contains("sk-secret"));
+        assert!(store.render_for_prompt().is_none());
+
+        store.set_enabled(true);
+        let rendered = store
+            .render_for_prompt()
+            .expect("opt-in enables prompt rendering");
+        assert!(rendered.contains("preferred editor is Zed"));
+        assert!(!rendered.contains("sk-secret"));
+
+        assert!(store.delete_by_id(e1.id));
+        assert!(store.entries().is_empty());
+        assert!(store.undo_last());
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.entries()[0].id, e1.id);
+
+        let cfg = test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions");
+        let req = build_multimodal_plan_request(&cfg, "open my editor", None, None, &[], 3)
+            .expect("build plan request")
+            .with_personal_memory_context(Some(rendered));
+        let wire = encode_wire_request(&cfg, &req).expect("wire encodes");
+        assert!(wire.body_json.contains("preferred editor is Zed"));
+        assert!(!wire.body_json.contains("sk-secret"));
     }
 }

@@ -230,6 +230,10 @@ pub struct HudViewModel {
     pub saved_skill_count: usize,
     /// Active 3x-repetition Skill suggestion prompt, if any.
     pub pending_skill_suggestion_redacted: Option<String>,
+    /// Whether opt-in utterance-only Personal Memory is enabled.
+    pub personal_memory_enabled: bool,
+    /// Visible list of `(id, redacted_text)` personal memory entries.
+    pub personal_memory_entries: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +263,10 @@ pub enum HudCommand {
     GuideNext,
     GuideBack,
     GuideDone,
+    SetPersonalMemoryEnabled(bool),
+    DeletePersonalMemory(u64),
+    UndoPersonalMemory,
+    ClearPersonalMemory,
     CancelWatch,
     ReleasePushToTalk,
     ReloadShortcuts(String),
@@ -437,7 +445,7 @@ impl UiController {
                     format!("Reasoning effort set to {label} ($0).")
                 }
                 MetaControlCommand::RememberFact(fact) => {
-                    if self.engine.remember_meta_note(&fact) {
+                    if self.engine.remember_utterance_at(&fact, now_utc_secs).is_ok() {
                         let safe = self.redact_text(&fact);
                         format!("Remembered ($0): {safe}")
                     } else {
@@ -1332,6 +1340,38 @@ impl UiController {
                 self.step_status = "Guide completed".to_string();
                 self.refresh(now_utc_secs)
             }
+            HudCommand::SetPersonalMemoryEnabled(enabled) => {
+                self.engine.set_personal_memory_enabled(enabled);
+                self.step_status = if enabled {
+                    "Personal Memory enabled (utterance-only)".to_string()
+                } else {
+                    "Personal Memory disabled".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::DeletePersonalMemory(id) => {
+                let removed = self.engine.delete_personal_memory(id);
+                self.step_status = if removed {
+                    "Deleted personal memory entry".to_string()
+                } else {
+                    "Memory entry not found".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::UndoPersonalMemory => {
+                let undone = self.engine.undo_personal_memory();
+                self.step_status = if undone {
+                    "Undid last personal memory change".to_string()
+                } else {
+                    "Nothing to undo in personal memory".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ClearPersonalMemory => {
+                self.engine.clear_personal_memory();
+                self.step_status = "Cleared all personal memories".to_string();
+                self.refresh(now_utc_secs)
+            }
             HudCommand::CancelWatch => {
                 self.engine.cancel_watch();
                 self.pending_watch_tts = None;
@@ -1597,6 +1637,13 @@ impl UiController {
                     s.suggested_name, s.repeat_count
                 ))
             }),
+            personal_memory_enabled: self.engine.is_personal_memory_enabled(),
+            personal_memory_entries: self
+                .engine
+                .personal_memory_entries()
+                .into_iter()
+                .map(|e| (e.id, e.text_redacted))
+                .collect(),
         }
     }
 }

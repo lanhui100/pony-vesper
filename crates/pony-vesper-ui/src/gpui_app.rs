@@ -245,6 +245,8 @@ impl PonyVesperHudView {
                 guide_step_total: 0,
                 saved_skill_count: 0,
                 pending_skill_suggestion_redacted: None,
+                personal_memory_enabled: false,
+                personal_memory_entries: Vec::new(),
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 

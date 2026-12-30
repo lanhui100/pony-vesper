@@ -271,7 +271,7 @@ struct EngineInner {
     undo: UndoStack,
     router: FastPathRouter,
     reasoning_effort: ReasoningEffort,
-    meta_notes: Vec<String>,
+    personal_memory: crate::memory::PersonalMemoryStore,
     skills: crate::skills::SkillStore,
     llm_retry_delay_ms: u64,
 }
@@ -346,7 +346,7 @@ impl AgentEngine {
                 undo: UndoStack::new(),
                 router: FastPathRouter::new(),
                 reasoning_effort: ReasoningEffort::Normal,
-                meta_notes: Vec::new(),
+                personal_memory: crate::memory::PersonalMemoryStore::new(),
                 skills: crate::skills::SkillStore::new(),
                 llm_retry_delay_ms: 0,
             }),
@@ -523,51 +523,82 @@ impl AgentEngine {
         }
     }
 
-    /// Stores an explicit user-spoken fact (redacted via `PrivacyShield`, bounded to `MAX_META_NOTES`).
+    /// Stores an explicit user-spoken fact (redacted via `PrivacyShield`, utterance-only).
     pub fn remember_meta_note(&self, raw_fact: &str) -> bool {
-        let cleaned = self.privacy.redact_text(raw_fact).trim().to_string();
-        if cleaned.is_empty() || cleaned.chars().any(|c| c.is_control()) {
-            return false;
-        }
-        let Ok(mut inner) = self.inner.lock() else {
-            return false;
-        };
-        let lower = cleaned.to_ascii_lowercase();
-        if inner
-            .meta_notes
-            .iter()
-            .any(|n| n.to_ascii_lowercase() == lower)
-        {
-            return true;
-        }
-        if inner.meta_notes.len() >= MAX_META_NOTES {
-            inner.meta_notes.remove(0);
-        }
-        inner.meta_notes.push(cleaned);
-        true
+        self.remember_utterance_at(raw_fact, 0).is_ok()
+    }
+
+    /// Stores an explicit user-spoken fact with timestamp into opt-in `PersonalMemoryStore`.
+    pub fn remember_utterance_at(
+        &self,
+        raw_fact: &str,
+        now_utc_secs: u64,
+    ) -> Result<crate::memory::MemoryEntry, &'static str> {
+        let mut inner = self.inner.lock().map_err(|_| "engine lock poisoned")?;
+        inner
+            .personal_memory
+            .remember_utterance(raw_fact, now_utc_secs, &self.privacy)
     }
 
     /// Removes remembered facts matching `query` (case-insensitive substring), returning count removed.
     pub fn forget_meta_note(&self, query: &str) -> usize {
-        let needle = query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return 0;
-        }
-        let Ok(mut inner) = self.inner.lock() else {
-            return 0;
-        };
-        let before = inner.meta_notes.len();
-        inner
-            .meta_notes
-            .retain(|n| !n.to_ascii_lowercase().contains(&needle));
-        before.saturating_sub(inner.meta_notes.len())
+        self.inner
+            .lock()
+            .map(|mut i| i.personal_memory.forget_matching(query))
+            .unwrap_or(0)
     }
 
     pub fn meta_notes(&self) -> Vec<String> {
         self.inner
             .lock()
-            .map(|i| i.meta_notes.clone())
+            .map(|i| {
+                i.personal_memory
+                    .entries()
+                    .into_iter()
+                    .map(|e| e.text_redacted)
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    pub fn set_personal_memory_enabled(&self, enabled: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.personal_memory.set_enabled(enabled);
+        }
+    }
+
+    pub fn is_personal_memory_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|i| i.personal_memory.is_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn personal_memory_entries(&self) -> Vec<crate::memory::MemoryEntry> {
+        self.inner
+            .lock()
+            .map(|i| i.personal_memory.entries())
+            .unwrap_or_default()
+    }
+
+    pub fn delete_personal_memory(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .map(|mut i| i.personal_memory.delete_by_id(id))
+            .unwrap_or(false)
+    }
+
+    pub fn undo_personal_memory(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|mut i| i.personal_memory.undo_last())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_personal_memory(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.personal_memory.clear_all();
+        }
     }
 
     pub fn save_last_as_skill(
@@ -1322,7 +1353,15 @@ impl AgentEngine {
                 &step_history,
                 remaining,
             ) {
-                Ok(r) => r.with_reasoning_effort(effective_effort),
+                Ok(r) => {
+                    let personal_mem_ctx = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|i| i.personal_memory.render_for_prompt());
+                    r.with_reasoning_effort(effective_effort)
+                        .with_personal_memory_context(personal_mem_ctx)
+                }
                 Err(e) => {
                     let _ = self.cost.cancel(reservation);
                     return Err(CoreError::Llm(e));

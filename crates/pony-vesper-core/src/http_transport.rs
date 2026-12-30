@@ -121,6 +121,12 @@ pub fn encode_wire_request(
     } else {
         format!("{}\n\n{}", req.user_goal, req.untrusted_ui_context)
     };
+    if let Some(ref mem_ctx) = req.personal_memory_context {
+        if !mem_ctx.is_empty() {
+            user_content.push('\n');
+            user_content.push_str(mem_ctx);
+        }
+    }
     if req.reasoning_effort != ReasoningEffort::Normal {
         user_content.push_str(&format!(
             "\n[REASONING_EFFORT: {}]",

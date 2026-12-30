@@ -120,11 +120,18 @@ pub struct LlmPlanRequest {
     pub zdr_policy: Option<ZdrRoutingPolicy>,
     pub max_tokens: u32,
     pub reasoning_effort: ReasoningEffort,
+    /// Optional opt-in, utterance-only redacted user memory block (never screen/UI data).
+    pub personal_memory_context: Option<String>,
 }
 
 impl LlmPlanRequest {
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = effort;
+        self
+    }
+
+    pub fn with_personal_memory_context(mut self, ctx: Option<String>) -> Self {
+        self.personal_memory_context = ctx;
         self
     }
 }
@@ -345,6 +352,7 @@ pub fn build_multimodal_plan_request(
         zdr_policy,
         max_tokens: cfg.max_tokens,
         reasoning_effort: ReasoningEffort::Normal,
+        personal_memory_context: None,
     })
 }
 
