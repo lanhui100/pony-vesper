@@ -193,13 +193,17 @@ pub fn is_valid_open_target(raw: &str) -> bool {
                 let Some(port) = after_close.strip_prefix(':') else {
                     return false;
                 };
-                if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                if !port.bytes().all(|b| b.is_ascii_digit())
+                    || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+                {
                     return false;
                 }
             }
             return true;
         } else if let Some((h, port)) = authority.split_once(':') {
-            if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            if !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
                 return false;
             }
             h
@@ -209,6 +213,7 @@ pub fn is_valid_open_target(raw: &str) -> bool {
         return !host.is_empty()
             && !host.starts_with('.')
             && !host.ends_with('.')
+            && !host.contains("..")
             && host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));

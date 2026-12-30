@@ -271,8 +271,11 @@ pub fn parse_assistant_reply_text(body: &str) -> Result<String, LlmError> {
         let mut parts = Vec::new();
         for block in arr {
             if let Some(b) = block.as_object() {
-                let kind = b.get("type").and_then(JsonValue::as_str);
-                if matches!(kind, None | Some("text")) {
+                let is_text_block = match b.get("type") {
+                    None => true,
+                    Some(v) => v.as_str() == Some("text"),
+                };
+                if is_text_block {
                     if let Some(text) = b.get("text").and_then(JsonValue::as_str) {
                         if !text.is_empty() {
                             parts.push(text);
@@ -440,11 +443,14 @@ fn extract_json_object_candidates(raw: &str) -> Vec<&str> {
 }
 
 fn is_plan_like_object(obj: &std::collections::BTreeMap<String, JsonValue>) -> bool {
-    obj.contains_key("reply")
-        || obj.contains_key("actions")
-        || obj.contains_key("action")
-        || obj.contains_key("annotations")
-        || obj.contains_key("done")
+    let valid_reply = obj.get("reply").is_some_and(|v| v.as_str().is_some());
+    let valid_actions = obj.get("actions").is_some_and(|v| v.as_array().is_some());
+    let valid_action = obj.get("action").is_some_and(|v| v.as_object().is_some());
+    let valid_annotations = obj
+        .get("annotations")
+        .is_some_and(|v| v.as_array().is_some());
+    let valid_done = obj.get("done").is_some_and(|v| v.as_bool().is_some());
+    valid_reply || valid_actions || valid_action || valid_annotations || valid_done
 }
 
 fn json_i32(v: &JsonValue) -> Option<i32> {
@@ -592,19 +598,15 @@ pub fn parse_structured_plan_response(
     privacy: &PrivacyShield,
 ) -> LlmPlanResponse {
     let mut chosen_obj = None;
-    let mut fallback_obj = None;
     for candidate in extract_json_object_candidates(raw_reply) {
         if let Ok(JsonValue::Object(obj)) = parse_json(candidate) {
             if is_plan_like_object(&obj) {
                 chosen_obj = Some(obj);
                 break;
             }
-            if fallback_obj.is_none() {
-                fallback_obj = Some(obj);
-            }
         }
     }
-    if let Some(obj) = chosen_obj.or(fallback_obj) {
+    if let Some(obj) = chosen_obj {
         let reply = obj
             .get("reply")
             .and_then(JsonValue::as_str)
@@ -854,6 +856,18 @@ mod tests {
         assert_eq!(plan2.assistant_reply, "Second wins");
         assert!(!plan2.done);
         assert_eq!(plan2.proposed_actions.len(), 1);
+
+        // Unrelated JSON in plain prose must NOT swallow the prose reply.
+        let prose_cfg = r#"Here is your config: {"host":"localhost","port":8080}"#;
+        let plan3 = parse_structured_plan_response(prose_cfg, None, &privacy);
+        assert!(plan3.assistant_reply.contains("Here is your config"));
+        assert!(plan3.done);
+
+        // Spoofed/type-mismatched earlier object must NOT hijack the real plan object.
+        let spoofed = r#"Example {"action":"save","reply":42} real plan {"reply":"Real","done":true,"actions":[{"type":"press_key","key":"Tab"}]}"#;
+        let plan4 = parse_structured_plan_response(spoofed, None, &privacy);
+        assert_eq!(plan4.assistant_reply, "Real");
+        assert_eq!(plan4.proposed_actions.len(), 1);
     }
 
     #[test]

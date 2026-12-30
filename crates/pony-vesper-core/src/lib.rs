@@ -636,6 +636,14 @@ mod tests {
             err.is_err(),
             "sensitive browser domain must fail closed on approval"
         );
+        assert!(
+            !engine.has_paused_goal(),
+            "domain block during approval must clear paused_goal"
+        );
+        let after_block = engine
+            .snapshot(1013)
+            .unwrap_or_else(|e| panic!("snap: {e}"));
+        assert!(after_block.pending_confirmation.is_none());
     }
 
     #[test]

@@ -337,6 +337,8 @@ impl AgentEngine {
             }
         };
         if let Ok(mut inner) = self.inner.lock() {
+            inner.paused_goal = None;
+            inner.pause_reason = None;
             if let Ok(next) = transition(&inner.state, event) {
                 inner.state = next;
             }
@@ -1227,9 +1229,24 @@ impl AgentEngine {
         }
 
         let live_ctx = self.platform.active_target_context()?;
-        self.privacy
+        if let Err(e) = self
+            .privacy
             .check_browser_domain_allowed(&live_ctx.process_path, live_ctx.url_domain.as_deref())
-            .map_err(|e| CoreError::Platform(PlatformError::PrivacyBlocked(e)))?;
+        {
+            let _ = self.gate.revoke_all_pending();
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.pending_confirmation = None;
+                inner.paused_goal = None;
+                inner.pause_reason = None;
+                let ev = AgentEvent::ExecutionFailed {
+                    reason: self.privacy.redact_text(&e.to_string()),
+                };
+                if let Ok(next) = transition(&inner.state, ev) {
+                    inner.state = next;
+                }
+            }
+            return Err(CoreError::Platform(PlatformError::PrivacyBlocked(e)));
+        }
         let gen_id = self.platform.current_generation();
         let approved =
             match self
@@ -1246,6 +1263,8 @@ impl AgentEngine {
                     ) {
                         if let Ok(mut inner) = self.inner.lock() {
                             inner.pending_confirmation = None;
+                            inner.paused_goal = None;
+                            inner.pause_reason = None;
                             let ev = if matches!(e, SafetyError::TokenExpired) {
                                 AgentEvent::ConfirmationTimeout
                             } else {
