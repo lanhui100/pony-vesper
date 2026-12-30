@@ -56,6 +56,9 @@ impl FastPathRouter {
             || lower == "stop"
             || lower == "sleep"
             || is_window_tiling_command(&lower)
+            || resolve_tab_position_action(&lower).is_some()
+            || resolve_switch_back_app_action(&lower).is_some()
+            || crate::shortcuts::parse_meta_control_command(&lower).is_some()
             || crate::shortcuts::is_watch_command(&lower)
             || self.shortcuts.contains_key(&lower)
         {
@@ -94,6 +97,12 @@ impl FastPathRouter {
         }
         if let Some(tiling_action) = resolve_window_tiling_action(&lower) {
             return Some(vec![FastPathCommand::Action(tiling_action)]);
+        }
+        if let Some(tab_action) = resolve_tab_position_action(&lower) {
+            return Some(vec![FastPathCommand::Action(tab_action)]);
+        }
+        if let Some(switch_action) = resolve_switch_back_app_action(&lower) {
+            return Some(vec![FastPathCommand::Action(switch_action)]);
         }
         if let Some(app) = lower.strip_prefix("open ") {
             let app_id = app.trim();
@@ -252,6 +261,182 @@ fn resolve_window_tiling_action(lower: &str) -> Option<Action> {
             key: "Tab".into(),
             modifiers,
         });
+    }
+    None
+}
+
+fn tab_modifier() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        vec!["Cmd".into()]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec!["Ctrl".into()]
+    }
+}
+
+/// Resolves `$0` local tab-by-position voice commands (e.g. `"go to the second tab"`,
+/// `"open the last terminal tab"`, `"tab 3"`, `"next tab"`, `"切到第二个标签页"`).
+fn resolve_tab_position_action(raw_lower: &str) -> Option<Action> {
+    let lower = raw_lower
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
+
+    if matches!(
+        lower,
+        "next tab" | "go to next tab" | "switch to next tab" | "下一个标签页" | "下个标签页"
+    ) {
+        return Some(Action::PressKey {
+            key: "Tab".into(),
+            modifiers: vec!["Ctrl".into()],
+        });
+    }
+    if matches!(
+        lower,
+        "previous tab"
+            | "prev tab"
+            | "go to previous tab"
+            | "switch to previous tab"
+            | "上一个标签页"
+            | "上个标签页"
+    ) {
+        return Some(Action::PressKey {
+            key: "Tab".into(),
+            modifiers: vec!["Ctrl".into(), "Shift".into()],
+        });
+    }
+
+    // Must explicitly refer to a tab (English or Chinese)
+    let is_en_tab = lower.ends_with(" tab") || lower.starts_with("tab ") || lower.contains(" tab ");
+    let is_zh_tab = lower.contains("标签页") || lower.contains("标签");
+    if !is_en_tab && !is_zh_tab {
+        return None;
+    }
+
+    // Check explicit "last ... tab" / "最后一个标签页" -> shortcut digit 9
+    if lower.contains("last ") || lower.contains("最后一个") || lower.contains("末尾") {
+        return Some(Action::PressKey {
+            key: "9".into(),
+            modifiers: tab_modifier(),
+        });
+    }
+
+    let digit = if lower.contains("first")
+        || lower.contains("1st")
+        || lower.contains("第一")
+        || lower.contains("第1")
+        || lower.ends_with("tab 1")
+        || lower == "tab 1"
+    {
+        Some("1")
+    } else if lower.contains("second")
+        || lower.contains("2nd")
+        || lower.contains("第二")
+        || lower.contains("第2")
+        || lower.ends_with("tab 2")
+        || lower == "tab 2"
+    {
+        Some("2")
+    } else if lower.contains("third")
+        || lower.contains("3rd")
+        || lower.contains("第三")
+        || lower.contains("第3")
+        || lower.ends_with("tab 3")
+        || lower == "tab 3"
+    {
+        Some("3")
+    } else if lower.contains("fourth")
+        || lower.contains("4th")
+        || lower.contains("第四")
+        || lower.contains("第4")
+        || lower.ends_with("tab 4")
+        || lower == "tab 4"
+    {
+        Some("4")
+    } else if lower.contains("fifth")
+        || lower.contains("5th")
+        || lower.contains("第五")
+        || lower.contains("第5")
+        || lower.ends_with("tab 5")
+        || lower == "tab 5"
+    {
+        Some("5")
+    } else if lower.contains("sixth")
+        || lower.contains("6th")
+        || lower.contains("第六")
+        || lower.contains("第6")
+        || lower.ends_with("tab 6")
+        || lower == "tab 6"
+    {
+        Some("6")
+    } else if lower.contains("seventh")
+        || lower.contains("7th")
+        || lower.contains("第七")
+        || lower.contains("第7")
+        || lower.ends_with("tab 7")
+        || lower == "tab 7"
+    {
+        Some("7")
+    } else if lower.contains("eighth")
+        || lower.contains("8th")
+        || lower.contains("第八")
+        || lower.contains("第8")
+        || lower.ends_with("tab 8")
+        || lower == "tab 8"
+    {
+        Some("8")
+    } else if lower.contains("ninth")
+        || lower.contains("9th")
+        || lower.contains("第九")
+        || lower.contains("第9")
+        || lower.ends_with("tab 9")
+        || lower == "tab 9"
+    {
+        Some("9")
+    } else {
+        None
+    };
+
+    digit.map(|k| Action::PressKey {
+        key: k.into(),
+        modifiers: tab_modifier(),
+    })
+}
+
+/// Resolves `$0` app switch-back phrases (e.g. `"switch back to vscode"`, `"go back to terminal"`).
+fn resolve_switch_back_app_action(raw_lower: &str) -> Option<Action> {
+    let lower = raw_lower
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
+    for prefix in [
+        "switch back to ",
+        "go back to ",
+        "back to ",
+        "switch to ",
+        "切回 ",
+        "切回到 ",
+        "切换到 ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let app_id = rest
+                .trim()
+                .strip_prefix("the ")
+                .unwrap_or(rest.trim())
+                .trim();
+            if !app_id.is_empty()
+                && app_id.len() <= 64
+                && !app_id.contains("tab")
+                && !app_id.contains("标签")
+                && crate::shortcuts::is_valid_open_target(app_id)
+            {
+                return Some(Action::OpenApp {
+                    app_id: app_id.to_string(),
+                });
+            }
+        }
     }
     None
 }

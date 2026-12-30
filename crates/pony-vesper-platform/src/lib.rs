@@ -28,8 +28,10 @@ pub use native_driver::{
     clamp_scroll_notches, clip_screen_rect_to_buffer, compute_ui_state_hash,
     compute_ui_state_hash_with_focus, decode_uncompressed_bmp_rgba, is_uwp_aumid, key_name_to_vk,
     key_name_to_vk_spec, normalize_abs_coord, normalize_virtual_desktop_coord,
-    plan_type_text_segments, uwp_launch_arg, validate_exec_token, TypeTextSegment, Win32KeySpec,
-    MAX_SCROLL_NOTCHES, SAFE_CHILD_ENV_ALLOWLIST, TYPE_TEXT_MAX_UTF16_CHUNK,
+    plan_type_text_segments, type_text_pacing_for_process, uwp_launch_arg, validate_exec_token,
+    TypeTextSegment, Win32KeySpec, DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS, LEGACY_CONSOLE_CHUNK_DELAY_MS,
+    LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK, MAX_SCROLL_NOTCHES, SAFE_CHILD_ENV_ALLOWLIST,
+    TYPE_TEXT_MAX_UTF16_CHUNK,
 };
 #[cfg(all(feature = "os-native", target_os = "windows"))]
 pub use win32_hooks::Win32InputMonitor;

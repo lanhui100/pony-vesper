@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pony_vesper_core::{
-    AgentEngine, AgentProgressEvent, AgentState, AnnotationKind, CoreError, GuideAnnotation,
-    HudSnapshot, LlmProviderKind,
+    parse_meta_control_command, parse_skill_voice_command, AgentEngine, AgentProgressEvent,
+    AgentState, AnnotationKind, CoreError, GuideAnnotation, HudSnapshot, LlmProviderKind,
+    MetaControlCommand, ReasoningEffort, SkillVoiceCommand,
 };
 use pony_vesper_platform::{
     GlobalHotkeyEvent, InkCommand, InkOverlayExt, InkShapeKind, NoopInkOverlay, OverlayWindowExt,
@@ -18,9 +19,12 @@ use pony_vesper_safety::{
 };
 use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
-use crate::overlay::OverlayCanvasModel;
+use crate::overlay::{
+    adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand,
+    OverlayCanvasModel, OverlayFrameAnimation, OverlayRect,
+};
 use crate::settings::{
-    MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
+    MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
 };
 
 const DEFAULT_HUD_ESTIMATED_COST_MICROS: u64 = 50_000;
@@ -133,7 +137,64 @@ impl DockPosition {
     }
 }
 
-/// Active presentation mode of the floating HUD.
+/// Expressive Pony status mascot mood derived from live agent & voice state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MascotMood {
+    Listening,
+    Thinking,
+    Working,
+    Asking,
+    #[default]
+    Sleeping,
+}
+
+impl MascotMood {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Listening => "Listening",
+            Self::Thinking => "Thinking",
+            Self::Working => "Working",
+            Self::Asking => "Asking",
+            Self::Sleeping => "Sleeping",
+        }
+    }
+
+    pub fn derive(
+        state: &AgentState,
+        voice_state: VoiceState,
+        has_pending_confirmation: bool,
+        is_running_goal: bool,
+    ) -> Self {
+        if has_pending_confirmation
+            || matches!(state, AgentState::Confirming { .. } | AgentState::Paused)
+        {
+            Self::Asking
+        } else if matches!(state, AgentState::Planning { .. }) {
+            Self::Thinking
+        } else if matches!(state, AgentState::Executing { .. }) || is_running_goal {
+            Self::Working
+        } else if matches!(state, AgentState::Listening)
+            || matches!(voice_state, VoiceState::ActiveListening { .. })
+        {
+            Self::Listening
+        } else {
+            Self::Sleeping
+        }
+    }
+}
+
+/// Semantic whole-bar tint for peripheral status awareness:
+/// - `Neutral`: idle / listening / working normally
+/// - `Amber`: waiting for human confirmation or paused for user answer
+/// - `Red`: error / failure state
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudBarTone {
+    #[default]
+    Neutral,
+    Amber,
+    Red,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudPanelMode {
     CollapsedPill,
@@ -172,7 +233,13 @@ pub struct ConfirmationCardModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudViewModel {
     pub state_label: &'static str,
+    /// Whole-bar semantic color tone (`Neutral` / `Amber` / `Red`).
+    pub bar_tone: HudBarTone,
     pub voice_muted: bool,
+    /// Whether spoken TTS replies are muted (`"stop talking back"`).
+    pub tts_muted: bool,
+    /// Active default reasoning effort label (`"Low"`, `"Normal"`, or `"High"`).
+    pub reasoning_effort_label: &'static str,
     pub voice_status_redacted: String,
     pub settings_open: bool,
     pub partial_preview_redacted: Option<String>,
@@ -187,6 +254,8 @@ pub struct HudViewModel {
     pub step_status: String,
     pub has_paused_goal: bool,
     pub is_running_goal: bool,
+    /// True while the agent has automatically escalated reasoning effort ("Thinking harder").
+    pub thinking_harder: bool,
     pub active_annotations: Vec<GuideAnnotation>,
     pub panel_mode: HudPanelMode,
     pub dock_position: DockPosition,
@@ -201,6 +270,28 @@ pub struct HudViewModel {
     pub is_watching: bool,
     /// Rich redacted `WatchEye` badge details when a local monitor is active.
     pub watch_badge: Option<pony_vesper_core::WatchStatusSnapshot>,
+    /// Active `$0` Guide step index (0-based) when step-by-step guidance is active.
+    pub guide_step_index: Option<usize>,
+    /// Total steps in the active Guide session (`0` when inactive).
+    pub guide_step_total: usize,
+    /// Number of saved `$0` voice-recorded Skills.
+    pub saved_skill_count: usize,
+    /// Active 3x-repetition Skill suggestion prompt, if any.
+    pub pending_skill_suggestion_redacted: Option<String>,
+    /// Whether opt-in utterance-only Personal Memory is enabled.
+    pub personal_memory_enabled: bool,
+    /// Visible list of `(id, redacted_text)` personal memory entries.
+    pub personal_memory_entries: Vec<(u64, String)>,
+    /// Active Settings section (always opens at `SettingsTab::ModelAndKeys`).
+    pub active_settings_tab: SettingsTab,
+    /// 90-day per-provider cost breakdown `(provider, spent_micros, request_count)`.
+    pub cost_by_provider_90d: Vec<(String, u64, u64)>,
+    /// Whether the Pony status mascot is visible in the HUD (Settings -> Appearance toggle).
+    pub mascot_enabled: bool,
+    /// Current expressive Pony mascot mood.
+    pub mascot_mood: MascotMood,
+    /// Number of frames in the active lightweight vector overlay animation (`0` if inactive).
+    pub overlay_animation_frame_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +310,23 @@ pub enum HudCommand {
     PauseGoal,
     SteerGoal(String),
     ClearAnnotations,
+    MoveAnnotation {
+        id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    DismissAnnotation {
+        id: u64,
+    },
+    GuideNext,
+    GuideBack,
+    GuideDone,
+    SetPersonalMemoryEnabled(bool),
+    DeletePersonalMemory(u64),
+    UndoPersonalMemory,
+    ClearPersonalMemory,
+    SelectSettingsTab(SettingsTab),
+    SetMascotEnabled(bool),
     CancelWatch,
     ReleasePushToTalk,
     ReloadShortcuts(String),
@@ -243,9 +351,15 @@ pub struct UiController {
     ink_overlay: Arc<dyn InkOverlayExt>,
     tray: Arc<dyn TrayAdapter>,
     overlay_canvas: OverlayCanvasModel,
+    guide_session: GuideSession,
+    last_error_active: bool,
+    tts_muted: bool,
     voice_status_redacted: String,
     step_status: String,
+    thinking_harder: bool,
     settings_open: bool,
+    active_settings_tab: SettingsTab,
+    mascot_enabled: bool,
     panel_mode: HudPanelMode,
     dock_position: DockPosition,
     onboarding_step: OnboardingStep,
@@ -286,9 +400,15 @@ impl UiController {
             ink_overlay: Arc::new(NoopInkOverlay),
             tray,
             overlay_canvas: OverlayCanvasModel::new(),
+            guide_session: GuideSession::new(),
+            last_error_active: false,
+            tts_muted: false,
             voice_status_redacted: "Voice Idle".into(),
             step_status: String::new(),
+            thinking_harder: false,
             settings_open: false,
+            active_settings_tab: SettingsTab::ModelAndKeys,
+            mascot_enabled: true,
             panel_mode: HudPanelMode::CollapsedPill,
             dock_position: DockPosition::TopCenter,
             onboarding_step: OnboardingStep::Welcome,
@@ -335,6 +455,164 @@ impl UiController {
         &self.overlay_canvas
     }
 
+    pub fn set_overlay_frame_animation(&mut self, animation: OverlayFrameAnimation) {
+        self.overlay_canvas.set_frame_animation(animation);
+    }
+
+    pub fn clear_overlay_frame_animation(&mut self) {
+        self.overlay_canvas.clear_frame_animation();
+    }
+
+    /// Starts a `$0` local step-by-step Guide session (navigated via `next`/`back`/`done`)
+    /// and renders the first step on the click-through ink overlay.
+    pub fn start_guide_session(&mut self, steps: Vec<GuideAnnotation>) {
+        self.guide_session.start(steps);
+        if let Some(step) = self.guide_session.current_step().cloned() {
+            let total = self.guide_session.len();
+            self.step_status = format!("Guide 1/{total}: {}", self.redact_text(&step.label));
+            self.sync_annotations_to_ink(&[step]);
+        } else {
+            let _ = self.ink_overlay.clear();
+        }
+    }
+
+    pub fn is_tts_muted(&self) -> bool {
+        self.tts_muted
+    }
+
+    pub fn set_tts_muted(&mut self, muted: bool) {
+        self.tts_muted = muted;
+        if muted {
+            self.tts.stop();
+        }
+    }
+
+    /// Handles `$0` local say-it-at-any-time meta-controls (`stop talking back`,
+    /// `lower your effort`, `remember that ...`, `forget ...`) and guide/drawing commands
+    /// before invoking the LLM.
+    pub fn try_handle_local_voice_or_meta(
+        &mut self,
+        text: &str,
+        now_utc_secs: u64,
+    ) -> Option<Result<HudViewModel, UiError>> {
+        if let Some(meta) = parse_meta_control_command(text) {
+            self.last_error_active = false;
+            self.push_chat(ChatRole::User, text.trim());
+            let reply = match meta {
+                MetaControlCommand::SetTtsMuted(muted) => {
+                    self.set_tts_muted(muted);
+                    if muted {
+                        "Voice replies muted ($0).".to_string()
+                    } else {
+                        "Voice replies unmuted ($0).".to_string()
+                    }
+                }
+                MetaControlCommand::SetReasoningEffort(effort) => {
+                    self.engine.set_reasoning_effort(effort);
+                    let label = match effort {
+                        ReasoningEffort::Low => "Low",
+                        ReasoningEffort::Normal => "Normal",
+                        ReasoningEffort::High => "High",
+                    };
+                    format!("Reasoning effort set to {label} ($0).")
+                }
+                MetaControlCommand::RememberFact(fact) => {
+                    if self
+                        .engine
+                        .remember_utterance_at(&fact, now_utc_secs)
+                        .is_ok()
+                    {
+                        let safe = self.redact_text(&fact);
+                        format!("Remembered ($0): {safe}")
+                    } else {
+                        "Could not save empty or invalid memory note.".to_string()
+                    }
+                }
+                MetaControlCommand::ForgetFact(query) => {
+                    let removed = self.engine.forget_meta_note(&query);
+                    if removed > 0 {
+                        format!("Forgot {removed} matching memory item(s) ($0).")
+                    } else {
+                        "No matching memory item found to forget ($0).".to_string()
+                    }
+                }
+            };
+            self.step_status = reply.clone();
+            self.push_chat(ChatRole::System, &reply);
+            return Some(self.refresh(now_utc_secs));
+        }
+
+        if let Some(skill_cmd) = parse_skill_voice_command(text) {
+            let handled_reply = match skill_cmd {
+                SkillVoiceCommand::SaveLastAs(name) => {
+                    match self.engine.save_last_as_skill(&name, now_utc_secs) {
+                        Ok(saved) => Some(format!(
+                            "Saved $0 skill '{}' ({} action(s)).",
+                            self.redact_text(&saved.name),
+                            saved.actions.len()
+                        )),
+                        Err(reason) => Some(reason.to_string()),
+                    }
+                }
+                SkillVoiceCommand::DeleteSkill(name) => {
+                    if self.engine.delete_skill(&name) {
+                        Some(format!("Deleted skill '{}' ($0).", self.redact_text(&name)))
+                    } else {
+                        Some(format!(
+                            "No saved skill named '{}' ($0).",
+                            self.redact_text(&name)
+                        ))
+                    }
+                }
+                SkillVoiceCommand::AcceptSuggestion(custom_name)
+                    if self.engine.pending_skill_suggestion().is_some() =>
+                {
+                    match self
+                        .engine
+                        .accept_skill_suggestion(custom_name.as_deref(), now_utc_secs)
+                    {
+                        Ok(saved) => Some(format!(
+                            "Saved suggested $0 skill '{}' ({} action(s)).",
+                            self.redact_text(&saved.name),
+                            saved.actions.len()
+                        )),
+                        Err(reason) => Some(reason.to_string()),
+                    }
+                }
+                SkillVoiceCommand::DismissSuggestion
+                    if self.engine.pending_skill_suggestion().is_some() =>
+                {
+                    let _ = self.engine.dismiss_skill_suggestion();
+                    Some("Dismissed skill suggestion ($0).".to_string())
+                }
+                _ => None,
+            };
+            if let Some(reply) = handled_reply {
+                self.last_error_active = false;
+                self.push_chat(ChatRole::User, text.trim());
+                self.step_status = reply.clone();
+                self.push_chat(ChatRole::System, &reply);
+                return Some(self.refresh(now_utc_secs));
+            }
+        }
+
+        match parse_guide_voice_command(text)? {
+            GuideVoiceCommand::ClearDrawings => {
+                Some(self.handle_command(HudCommand::ClearAnnotations, now_utc_secs))
+            }
+            GuideVoiceCommand::Next if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideNext, now_utc_secs))
+            }
+            GuideVoiceCommand::Back if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideBack, now_utc_secs))
+            }
+            GuideVoiceCommand::Done if self.guide_session.is_active() => {
+                Some(self.handle_command(HudCommand::GuideDone, now_utc_secs))
+            }
+            _ => None,
+        }
+    }
+
     pub fn overlay_canvas_mut(&mut self) -> &mut OverlayCanvasModel {
         &mut self.overlay_canvas
     }
@@ -369,6 +647,10 @@ impl UiController {
     /// Takes any pending redacted `WatchEye` completion message to be spoken via TTS
     /// *outside* the `UiController` mutex lock.
     pub fn take_pending_watch_tts(&mut self) -> Option<String> {
+        if self.tts_muted {
+            self.pending_watch_tts = None;
+            return None;
+        }
         self.pending_watch_tts.take()
     }
 
@@ -481,6 +763,13 @@ impl UiController {
         self.heard_line_redacted.clear();
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
+                if self
+                    .try_handle_local_voice_or_meta(&command, now_utc_secs)
+                    .is_some()
+                {
+                    return None;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, &command);
                 if !self.engine.is_running_goal()
                     && !self.worker_busy.load(Ordering::Acquire)
@@ -530,6 +819,8 @@ impl UiController {
                 max_steps,
                 window_title,
             } => {
+                self.thinking_harder = false;
+                self.last_error_active = false;
                 let safe_title = self.redact_text(window_title);
                 self.step_status = if safe_title.is_empty() {
                     format!("Step {step}/{max_steps}: observing screen...")
@@ -561,19 +852,50 @@ impl UiController {
             }
             AgentProgressEvent::AnnotationsUpdated(anns) => {
                 self.step_status = format!("Showing {} screen annotation(s)", anns.len());
-                self.sync_annotations_to_ink(anns);
+                let privacy = self.engine.privacy_shield();
+                for a in anns {
+                    let color = if a.color_hex != 0 {
+                        a.color_hex
+                    } else {
+                        adaptive_contrast_rgb(24, 24, 28)
+                    };
+                    self.overlay_canvas.push_persistent_with_kind(
+                        a.kind,
+                        OverlayRect {
+                            x: a.x,
+                            y: a.y,
+                            width: a.width,
+                            height: a.height,
+                        },
+                        &a.label,
+                        color,
+                        privacy,
+                    );
+                }
+                self.sync_overlay_canvas_to_ink();
+            }
+            AgentProgressEvent::Retrying { step, .. } => {
+                self.step_status = format!("Step {step}: retrying model...");
+            }
+            AgentProgressEvent::ThinkingHarder { .. } => {
+                self.thinking_harder = true;
+                self.step_status = "Thinking harder...".to_string();
             }
             AgentProgressEvent::Paused { reason, step } => {
+                self.thinking_harder = false;
                 let safe_reason = self.redact_text(reason);
                 self.step_status = format!("Paused at step {step}: {safe_reason}");
             }
             AgentProgressEvent::NeedsConfirmation(_) => {
+                self.thinking_harder = false;
                 self.step_status = "Waiting for confirmation...".to_string();
                 if self.panel_mode == HudPanelMode::CollapsedPill {
                     self.panel_mode = HudPanelMode::ExpandedDrawer;
                 }
             }
             AgentProgressEvent::Completed { steps_executed, .. } => {
+                self.thinking_harder = false;
+                self.last_error_active = false;
                 self.step_status = if *steps_executed > 0 {
                     format!("Done ({steps_executed} action(s))")
                 } else {
@@ -581,6 +903,8 @@ impl UiController {
                 };
             }
             AgentProgressEvent::Failed { reason } => {
+                self.thinking_harder = false;
+                self.last_error_active = true;
                 let safe_reason = self.redact_text(reason);
                 self.step_status = format!("Failed: {safe_reason}");
             }
@@ -618,12 +942,13 @@ impl UiController {
     ) -> Option<String> {
         match result {
             Ok(snap) => {
+                self.last_error_active = false;
                 if snap.pending_confirmation.is_some()
                     && self.panel_mode == HudPanelMode::CollapsedPill
                 {
                     self.panel_mode = HudPanelMode::ExpandedDrawer;
                 }
-                let to_speak = if speak_reply && !snap.last_reply.is_empty() {
+                let to_speak = if speak_reply && !self.tts_muted && !snap.last_reply.is_empty() {
                     Some(self.engine.privacy_shield().redact_text(&snap.last_reply))
                 } else {
                     None
@@ -632,6 +957,8 @@ impl UiController {
                 to_speak
             }
             Err(err) => {
+                self.thinking_harder = false;
+                self.last_error_active = true;
                 let msg = self.engine.privacy_shield().redact_text(&err.to_string());
                 self.step_status = format!("Error: {msg}");
                 self.report_error("pony-vesper-core", &msg);
@@ -649,6 +976,10 @@ impl UiController {
     ) -> Result<HudViewModel, UiError> {
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
+                if let Some(res) = self.try_handle_local_voice_or_meta(&command, now_utc_secs) {
+                    return res;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, &command);
                 match self.engine.handle_final_command(
                     &command,
@@ -661,12 +992,14 @@ impl UiController {
                             let safe_reply =
                                 self.engine.privacy_shield().redact_text(&snap.last_reply);
                             self.push_chat(ChatRole::Assistant, &safe_reply);
-                            if let Err(err) = self.tts.speak(&safe_reply) {
-                                self.diagnostics.emit(
-                                    DiagLevel::Warn,
-                                    "pony-vesper-ui",
-                                    &format!("TTS speak failed: {err}"),
-                                );
+                            if !self.tts_muted {
+                                if let Err(err) = self.tts.speak(&safe_reply) {
+                                    self.diagnostics.emit(
+                                        DiagLevel::Warn,
+                                        "pony-vesper-ui",
+                                        &format!("TTS speak failed: {err}"),
+                                    );
+                                }
                             }
                         }
                         self.sync_tray_and_overlay(&snap);
@@ -698,16 +1031,17 @@ impl UiController {
         let cmds: Vec<InkCommand> = anns
             .iter()
             .map(|a| {
-                let (kind, default_rgb) = match a.kind {
-                    AnnotationKind::HighlightBox => (InkShapeKind::HighlightRect, 0x3b82f6),
-                    AnnotationKind::Circle => (InkShapeKind::Circle, 0x10b981),
-                    AnnotationKind::Arrow => (InkShapeKind::Arrow, 0xf59e0b),
-                    AnnotationKind::Label => (InkShapeKind::HighlightRect, 0x8b5cf6),
+                let kind = match a.kind {
+                    AnnotationKind::HighlightBox => InkShapeKind::HighlightRect,
+                    AnnotationKind::Circle => InkShapeKind::Circle,
+                    AnnotationKind::Arrow => InkShapeKind::Arrow,
+                    AnnotationKind::Label => InkShapeKind::HighlightRect,
                 };
                 let color_rgb = if a.color_hex != 0 {
                     a.color_hex
                 } else {
-                    default_rgb
+                    // Default dark desktop assumption when pixel sample is unavailable; adaptive contrast picks white.
+                    adaptive_contrast_rgb(24, 24, 28)
                 };
                 InkCommand {
                     kind,
@@ -727,6 +1061,33 @@ impl UiController {
                 &format!("ink_overlay.set_shapes failed: {err}"),
             );
         }
+    }
+
+    fn sync_overlay_canvas_to_ink(&self) {
+        let anns = self.overlay_canvas.annotations();
+        if anns.is_empty() {
+            let _ = self.ink_overlay.clear();
+            return;
+        }
+        let cmds: Vec<InkCommand> = anns
+            .iter()
+            .map(|a| InkCommand {
+                kind: match a.kind {
+                    AnnotationKind::HighlightBox | AnnotationKind::Label => {
+                        InkShapeKind::HighlightRect
+                    }
+                    AnnotationKind::Circle => InkShapeKind::Circle,
+                    AnnotationKind::Arrow => InkShapeKind::Arrow,
+                },
+                x: a.rect.x,
+                y: a.rect.y,
+                width: a.rect.width,
+                height: a.rect.height,
+                color_rgb: a.color_rgb,
+                label: a.label_redacted.clone(),
+            })
+            .collect();
+        let _ = self.ink_overlay.set_shapes(&cmds);
     }
 
     /// Polls OS global hotkeys (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`) and
@@ -824,6 +1185,10 @@ impl UiController {
                 if trimmed.is_empty() {
                     return Err(UiError::EmptyInput);
                 }
+                if let Some(res) = self.try_handle_local_voice_or_meta(trimmed, now_utc_secs) {
+                    return res;
+                }
+                self.last_error_active = false;
                 self.push_chat(ChatRole::User, trimmed);
                 match self.engine.handle_final_command(
                     trimmed,
@@ -863,6 +1228,7 @@ impl UiController {
                     now_utc_secs,
                 ) {
                     Ok(updated) => {
+                        self.last_error_active = false;
                         self.push_chat(ChatRole::System, "High-risk action approved.");
                         self.sync_tray_and_overlay(&updated);
                         Ok(self.build_view_model(updated, now_utc_secs))
@@ -876,6 +1242,7 @@ impl UiController {
             HudCommand::RejectConfirmation => {
                 match self.engine.reject_pending_confirmation(now_utc_secs) {
                     Ok(updated) => {
+                        self.last_error_active = false;
                         self.push_chat(ChatRole::System, "High-risk action rejected.");
                         self.sync_tray_and_overlay(&updated);
                         Ok(self.build_view_model(updated, now_utc_secs))
@@ -889,6 +1256,9 @@ impl UiController {
             HudCommand::GlobalInterrupt => {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.engine.global_kill_switch();
+                self.thinking_harder = false;
+                self.last_error_active = false;
+                self.guide_session.clear();
                 self.tts.stop();
                 self.overlay_canvas.clear();
                 self.demo_annotations.clear();
@@ -912,12 +1282,14 @@ impl UiController {
             }
             HudCommand::ClearHistory => {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
+                self.last_error_active = false;
                 self.chat_history.clear();
                 self.heard_line_redacted.clear();
                 self.refresh(now_utc_secs)
             }
             HudCommand::OpenSettings => {
                 self.settings_open = true;
+                self.active_settings_tab = SettingsTab::ModelAndKeys;
                 self.panel_mode = HudPanelMode::Settings;
                 self.refresh(now_utc_secs)
             }
@@ -966,10 +1338,16 @@ impl UiController {
                 self.refresh(now_utc_secs)
             }
             HudCommand::ResumePaused => {
-                if let Err(err) = self.engine.resume_paused_goal(now_utc_secs, |_| {}) {
-                    let msg = self.engine.privacy_shield().redact_text(&err.to_string());
-                    self.step_status = format!("Resume failed: {msg}");
-                    self.report_error("pony-vesper-core", &msg);
+                match self.engine.resume_paused_goal(now_utc_secs, |_| {}) {
+                    Ok(_) => {
+                        self.last_error_active = false;
+                    }
+                    Err(err) => {
+                        self.last_error_active = true;
+                        let msg = self.engine.privacy_shield().redact_text(&err.to_string());
+                        self.step_status = format!("Resume failed: {msg}");
+                        self.report_error("pony-vesper-core", &msg);
+                    }
                 }
                 self.refresh(now_utc_secs)
             }
@@ -992,7 +1370,96 @@ impl UiController {
             HudCommand::ClearAnnotations => {
                 self.engine.clear_annotations();
                 self.demo_annotations.clear();
+                self.overlay_canvas.clear();
+                self.guide_session.clear();
                 let _ = self.ink_overlay.clear();
+                self.step_status = "Drawings cleared".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::MoveAnnotation { id, dx, dy } => {
+                if self.overlay_canvas.move_by(id, dx, dy) {
+                    self.sync_overlay_canvas_to_ink();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::DismissAnnotation { id } => {
+                if self.overlay_canvas.dismiss(id) {
+                    self.sync_overlay_canvas_to_ink();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideNext => {
+                if self.guide_session.advance() {
+                    if let Some(step) = self.guide_session.current_step().cloned() {
+                        let idx = self.guide_session.current_index().unwrap_or(0) + 1;
+                        let total = self.guide_session.len();
+                        self.step_status =
+                            format!("Guide {idx}/{total}: {}", self.redact_text(&step.label));
+                        self.sync_annotations_to_ink(&[step]);
+                    }
+                } else if self.guide_session.is_active() {
+                    self.guide_session.clear();
+                    let _ = self.ink_overlay.clear();
+                    self.step_status = "Guide completed".to_string();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideBack => {
+                if self.guide_session.back() {
+                    if let Some(step) = self.guide_session.current_step().cloned() {
+                        let idx = self.guide_session.current_index().unwrap_or(0) + 1;
+                        let total = self.guide_session.len();
+                        self.step_status =
+                            format!("Guide {idx}/{total}: {}", self.redact_text(&step.label));
+                        self.sync_annotations_to_ink(&[step]);
+                    }
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::GuideDone => {
+                self.guide_session.clear();
+                let _ = self.ink_overlay.clear();
+                self.step_status = "Guide completed".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::SetPersonalMemoryEnabled(enabled) => {
+                self.engine.set_personal_memory_enabled(enabled);
+                self.step_status = if enabled {
+                    "Personal Memory enabled (utterance-only)".to_string()
+                } else {
+                    "Personal Memory disabled".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::DeletePersonalMemory(id) => {
+                let removed = self.engine.delete_personal_memory(id);
+                self.step_status = if removed {
+                    "Deleted personal memory entry".to_string()
+                } else {
+                    "Memory entry not found".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::UndoPersonalMemory => {
+                let undone = self.engine.undo_personal_memory();
+                self.step_status = if undone {
+                    "Undid last personal memory change".to_string()
+                } else {
+                    "Nothing to undo in personal memory".to_string()
+                };
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ClearPersonalMemory => {
+                self.engine.clear_personal_memory();
+                self.step_status = "Cleared all personal memories".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::SelectSettingsTab(tab) => {
+                self.active_settings_tab = tab;
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::SetMascotEnabled(enabled) => {
+                self.mascot_enabled = enabled;
                 self.refresh(now_utc_secs)
             }
             HudCommand::CancelWatch => {
@@ -1195,9 +1662,32 @@ impl UiController {
             }
         });
 
+        let bar_tone = if matches!(snap.state, AgentState::Failed { .. }) || self.last_error_active
+        {
+            HudBarTone::Red
+        } else if pending_confirmation.is_some()
+            || matches!(
+                snap.state,
+                AgentState::Confirming { .. } | AgentState::Paused
+            )
+        {
+            HudBarTone::Amber
+        } else {
+            HudBarTone::Neutral
+        };
+
+        let has_pending_confirmation = pending_confirmation.is_some();
+        let is_running_goal = self.engine.is_running_goal();
         HudViewModel {
             state_label,
+            bar_tone,
             voice_muted: self.voice.state() == VoiceState::Muted,
+            tts_muted: self.tts_muted,
+            reasoning_effort_label: match self.engine.reasoning_effort() {
+                ReasoningEffort::Low => "Low",
+                ReasoningEffort::Normal => "Normal",
+                ReasoningEffort::High => "High",
+            },
             voice_status_redacted: self.voice_status_redacted.clone(),
             settings_open: self.settings_open,
             partial_preview_redacted,
@@ -1218,7 +1708,8 @@ impl UiController {
             pending_confirmation,
             step_status: self.step_status.clone(),
             has_paused_goal: self.engine.has_paused_goal(),
-            is_running_goal: self.engine.is_running_goal(),
+            is_running_goal,
+            thinking_harder: self.thinking_harder,
             active_annotations: {
                 let mut anns = self.engine.active_annotations();
                 anns.extend(self.demo_annotations.iter().cloned());
@@ -1233,6 +1724,44 @@ impl UiController {
             heard_line_redacted: self.heard_line_redacted.clone(),
             is_watching: self.engine.watch_status(now_utc_secs).is_some(),
             watch_badge: self.engine.watch_status(now_utc_secs),
+            guide_step_index: self.guide_session.current_index(),
+            guide_step_total: self.guide_session.len(),
+            saved_skill_count: self.engine.saved_skills().len(),
+            pending_skill_suggestion_redacted: self.engine.pending_skill_suggestion().map(|s| {
+                self.redact_text(&format!(
+                    "Save '{}' as a $0 Skill? (repeated {}x)",
+                    s.suggested_name, s.repeat_count
+                ))
+            }),
+            personal_memory_enabled: self.engine.is_personal_memory_enabled(),
+            personal_memory_entries: self
+                .engine
+                .personal_memory_entries()
+                .into_iter()
+                .map(|e| (e.id, e.text_redacted))
+                .collect(),
+            active_settings_tab: self.active_settings_tab,
+            cost_by_provider_90d: self
+                .engine
+                .cost_history_summary(now_utc_secs)
+                .map(|h| {
+                    h.by_provider
+                        .into_iter()
+                        .map(|p| (p.provider, p.spent_micros, p.request_count))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            mascot_enabled: self.mascot_enabled,
+            mascot_mood: MascotMood::derive(
+                &snap.state,
+                self.voice.state(),
+                has_pending_confirmation,
+                is_running_goal,
+            ),
+            overlay_animation_frame_count: self
+                .overlay_canvas
+                .active_frame_animation()
+                .map_or(0, OverlayFrameAnimation::frame_count),
         }
     }
 }

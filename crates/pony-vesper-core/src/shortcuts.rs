@@ -370,6 +370,147 @@ pub fn is_watch_command(text: &str) -> bool {
     parse_watch_command(text).is_some()
 }
 
+/// Say-it-at-any-time `$0` local meta-control commands that adjust assistant behavior
+/// without spending an LLM turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaControlCommand {
+    /// Mute or unmute spoken TTS replies (`"stop talking back"` / `"start talking back"`).
+    SetTtsMuted(bool),
+    /// Adjust default reasoning effort (`"lower your effort"` / `"think harder"` / `"normal effort"`).
+    SetReasoningEffort(crate::llm::ReasoningEffort),
+    /// Store a user-spoken fact in personal memory (`"remember that ..."`).
+    RememberFact(String),
+    /// Remove matching user-spoken facts from personal memory (`"forget ..."`).
+    ForgetFact(String),
+}
+
+/// Parses a user utterance into a `$0` local [`MetaControlCommand`] if it matches a
+/// say-it-at-any-time meta-control phrase.
+pub fn parse_meta_control_command(raw: &str) -> Option<MetaControlCommand> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 300 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let clean = trimmed
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
+    let lower = clean.to_ascii_lowercase();
+
+    // 1. TTS mute / unmute
+    if matches!(
+        lower.as_str(),
+        "stop talking back"
+            | "stop talking"
+            | "mute voice"
+            | "mute replies"
+            | "mute speech"
+            | "quiet mode"
+            | "be quiet"
+            | "别说话了"
+            | "停止播报"
+            | "关闭语音回复"
+            | "静音回复"
+    ) {
+        return Some(MetaControlCommand::SetTtsMuted(true));
+    }
+    if matches!(
+        lower.as_str(),
+        "start talking back"
+            | "unmute voice"
+            | "unmute replies"
+            | "unmute speech"
+            | "speak again"
+            | "打开语音回复"
+            | "恢复语音播报"
+    ) {
+        return Some(MetaControlCommand::SetTtsMuted(false));
+    }
+
+    // 2. Reasoning effort control
+    if matches!(
+        lower.as_str(),
+        "lower your effort"
+            | "lower effort"
+            | "use low effort"
+            | "low effort"
+            | "faster mode"
+            | "降低思考深度"
+            | "快速模式"
+    ) {
+        return Some(MetaControlCommand::SetReasoningEffort(
+            crate::llm::ReasoningEffort::Low,
+        ));
+    }
+    if matches!(
+        lower.as_str(),
+        "normal effort"
+            | "default effort"
+            | "reset effort"
+            | "standard effort"
+            | "正常模式"
+            | "默认思考深度"
+    ) {
+        return Some(MetaControlCommand::SetReasoningEffort(
+            crate::llm::ReasoningEffort::Normal,
+        ));
+    }
+    if matches!(
+        lower.as_str(),
+        "higher effort"
+            | "high effort"
+            | "use high effort"
+            | "raise your effort"
+            | "think harder"
+            | "提高思考深度"
+            | "深度思考模式"
+    ) {
+        return Some(MetaControlCommand::SetReasoningEffort(
+            crate::llm::ReasoningEffort::High,
+        ));
+    }
+
+    // 3. Explicit spoken remember / forget memory commands
+    for prefix in [
+        "remember that ",
+        "remember to ",
+        "remember ",
+        "记住我",
+        "记住 ",
+        "请记住 ",
+    ] {
+        if lower.starts_with(prefix) {
+            let fact = clean[prefix.len()..].trim();
+            if !fact.is_empty() && fact.len() <= 240 {
+                let normalized = if prefix == "记住我" {
+                    format!("我{fact}")
+                } else {
+                    fact.to_string()
+                };
+                return Some(MetaControlCommand::RememberFact(normalized));
+            }
+            return None;
+        }
+    }
+    for prefix in [
+        "forget that ",
+        "forget about ",
+        "forget ",
+        "忘掉 ",
+        "忘记 ",
+        "删除记忆 ",
+    ] {
+        if lower.starts_with(prefix) {
+            let query = clean[prefix.len()..].trim();
+            if !query.is_empty() && query.len() <= 240 {
+                return Some(MetaControlCommand::ForgetFact(query.to_string()));
+            }
+            return None;
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

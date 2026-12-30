@@ -30,6 +30,31 @@ use crate::win32_hooks::GlobalHotkeyEvent;
 
 /// Maximum UTF-16 code units sent in a single `SendInput` batch for `TypeText`.
 pub const TYPE_TEXT_MAX_UTF16_CHUNK: usize = 24;
+/// Tighter UTF-16 batch cap for Windows legacy console hosts (`conhost`, `cmd`, `powershell`).
+pub const LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK: usize = 12;
+/// Default inter-chunk pacing delay (ms) between `SendInput` batches.
+pub const DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS: u64 = 3;
+/// Inter-chunk pacing delay (ms) for Windows legacy console hosts to prevent dropped characters.
+pub const LEGACY_CONSOLE_CHUNK_DELAY_MS: u64 = 12;
+
+/// Returns `(max_utf16_chunk_units, inter_chunk_delay_ms)` tailored to `process_path`.
+pub fn type_text_pacing_for_process(process_path: &str) -> (usize, u64) {
+    let base = process_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(process_path)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    if matches!(stem, "conhost" | "cmd" | "powershell") {
+        (
+            LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+            LEGACY_CONSOLE_CHUNK_DELAY_MS,
+        )
+    } else {
+        (TYPE_TEXT_MAX_UTF16_CHUNK, DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS)
+    }
+}
 
 /// Maximum scroll wheel notches per axis in a single scroll action (prevents overflow/runaway).
 pub const MAX_SCROLL_NOTCHES: i32 = 20;
@@ -774,7 +799,8 @@ impl PlatformDriver for NativePlatformDriver {
                 res?;
             }
             Action::TypeText { text } => {
-                os_backend::type_text(text, self.synthetic_tag)?;
+                let (max_chunk, delay_ms) = type_text_pacing_for_process(&live_ctx.process_path);
+                os_backend::type_text(text, self.synthetic_tag, max_chunk, delay_ms)?;
             }
             Action::PressKey { key, modifiers } => {
                 os_backend::press_key(key, modifiers, self.synthetic_tag)?;
@@ -1663,8 +1689,13 @@ mod os_backend {
         send_inputs(&inputs)
     }
 
-    pub fn type_text(text: &str, tag: u64) -> Result<(), PlatformError> {
-        let segments = plan_type_text_segments(text, TYPE_TEXT_MAX_UTF16_CHUNK);
+    pub fn type_text(
+        text: &str,
+        tag: u64,
+        max_chunk_units: usize,
+        chunk_delay_ms: u64,
+    ) -> Result<(), PlatformError> {
+        let segments = plan_type_text_segments(text, max_chunk_units);
         let return_spec = Win32KeySpec {
             vk: 0x0D,
             extended: false,
@@ -1689,7 +1720,7 @@ mod os_backend {
                 }
             }
             if idx + 1 < total {
-                thread::sleep(Duration::from_millis(3));
+                thread::sleep(Duration::from_millis(chunk_delay_ms));
             }
         }
         Ok(())
@@ -1899,7 +1930,12 @@ mod os_backend {
         ))
     }
 
-    pub fn type_text(text: &str, _tag: u64) -> Result<(), PlatformError> {
+    pub fn type_text(
+        text: &str,
+        _tag: u64,
+        _max_chunk_units: usize,
+        _chunk_delay_ms: u64,
+    ) -> Result<(), PlatformError> {
         let status = Command::new("osascript")
             .arg("-e")
             .arg("on run argv\ntell application \"System Events\" to keystroke (item 1 of argv)\nend run")
@@ -1916,7 +1952,12 @@ mod os_backend {
     }
 
     pub fn press_key(key: &str, _modifiers: &[String], _tag: u64) -> Result<(), PlatformError> {
-        type_text(key, _tag)
+        type_text(
+            key,
+            _tag,
+            crate::TYPE_TEXT_MAX_UTF16_CHUNK,
+            crate::DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS,
+        )
     }
 
     pub fn cursor_position() -> Option<(i32, i32)> {
@@ -2043,7 +2084,12 @@ mod os_backend {
         Ok(())
     }
 
-    pub fn type_text(text: &str, _tag: u64) -> Result<(), PlatformError> {
+    pub fn type_text(
+        text: &str,
+        _tag: u64,
+        _max_chunk_units: usize,
+        _chunk_delay_ms: u64,
+    ) -> Result<(), PlatformError> {
         let status = Command::new("xdotool")
             .args(["type", "--clearmodifiers", "--", text])
             .status()
@@ -2304,5 +2350,36 @@ mod tests {
         );
         assert_ne!(base, pw);
         assert_ne!(base, other_domain);
+    }
+
+    #[test]
+    fn legacy_console_uses_tighter_sendinput_chunk_and_pacing() {
+        assert_eq!(
+            type_text_pacing_for_process(r"C:\Windows\System32\conhost.exe"),
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
+        );
+        assert_eq!(
+            type_text_pacing_for_process(r"C:\Windows\System32\cmd.exe"),
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
+        );
+        assert_eq!(
+            type_text_pacing_for_process(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            ),
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
+        );
+        assert_eq!(
+            type_text_pacing_for_process(r"C:\Program Files\WindowsApps\wt.exe"),
+            (TYPE_TEXT_MAX_UTF16_CHUNK, DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS)
+        );
     }
 }

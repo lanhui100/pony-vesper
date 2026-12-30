@@ -15,7 +15,8 @@ use gpui::{
 use pony_vesper_safety::{Redacted, ShutdownToken};
 
 use crate::hud::{
-    ChatRole, DockPosition, HudCommand, HudPanelMode, HudViewModel, OnboardingStep, UiController,
+    ChatRole, DockPosition, HudBarTone, HudCommand, HudPanelMode, HudViewModel, OnboardingStep,
+    UiController,
 };
 use crate::settings::{MicMode, SettingsDraft, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS};
 
@@ -203,7 +204,10 @@ impl PonyVesperHudView {
             .and_then(|mut c| c.refresh(now_utc_secs()).ok())
             .unwrap_or(HudViewModel {
                 state_label: "Idle",
+                bar_tone: HudBarTone::Neutral,
                 voice_muted: false,
+                tts_muted: false,
+                reasoning_effort_label: "Normal",
                 voice_status_redacted: "Voice Idle".into(),
                 settings_open: false,
                 partial_preview_redacted: None,
@@ -227,6 +231,7 @@ impl PonyVesperHudView {
                 step_status: String::new(),
                 has_paused_goal: false,
                 is_running_goal: false,
+                thinking_harder: false,
                 active_annotations: Vec::new(),
                 panel_mode: HudPanelMode::CollapsedPill,
                 dock_position: DockPosition::TopCenter,
@@ -237,6 +242,17 @@ impl PonyVesperHudView {
                 heard_line_redacted: String::new(),
                 is_watching: false,
                 watch_badge: None,
+                guide_step_index: None,
+                guide_step_total: 0,
+                saved_skill_count: 0,
+                pending_skill_suggestion_redacted: None,
+                personal_memory_enabled: false,
+                personal_memory_entries: Vec::new(),
+                active_settings_tab: crate::SettingsTab::ModelAndKeys,
+                cost_by_provider_90d: Vec::new(),
+                mascot_enabled: true,
+                mascot_mood: crate::MascotMood::Sleeping,
+                overlay_animation_frame_count: 0,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 
@@ -450,13 +466,25 @@ impl PonyVesperHudView {
         }
 
         let now = now_utc_secs();
+        let mut handled_locally_vm = None;
         let prepared = self.controller.lock().ok().and_then(|mut ctrl| {
+            if let Some(local_res) = ctrl.try_handle_local_voice_or_meta(trimmed, now) {
+                if let Ok(vm) = local_res {
+                    handled_locally_vm = Some(vm);
+                }
+                return None;
+            }
             let engine = ctrl.engine_arc();
             let tts = ctrl.tts_arc();
             ctrl.prepare_text_command(trimmed)
                 .ok()
                 .map(|(cmd, source)| (engine, tts, cmd, source))
         });
+        if let Some(vm) = handled_locally_vm {
+            self.snapshot = vm;
+            cx.notify();
+            return;
+        }
 
         let Some((engine, tts, cmd, source)) = prepared else {
             return;

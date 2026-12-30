@@ -12,6 +12,51 @@ pub const MIN_VAD_END_GRACE_MS: u32 = 600;
 pub const MAX_VAD_END_GRACE_MS: u32 = 2_500;
 pub const DEFAULT_VAD_END_GRACE_MS: u32 = 1_200;
 
+/// Settings sections ordered by setup/daily-use priority, always opening at `Model & Keys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    ModelAndKeys,
+    Voice,
+    SafetyAndPrivacy,
+    MemoryAndSkills,
+    CostLedger,
+    Appearance,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 6] = [
+        Self::ModelAndKeys,
+        Self::Voice,
+        Self::SafetyAndPrivacy,
+        Self::MemoryAndSkills,
+        Self::CostLedger,
+        Self::Appearance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ModelAndKeys => "Model & Keys",
+            Self::Voice => "Voice",
+            Self::SafetyAndPrivacy => "Safety & Privacy",
+            Self::MemoryAndSkills => "Memory & Skills",
+            Self::CostLedger => "Cost Ledger",
+            Self::Appearance => "Appearance",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::ModelAndKeys => 0,
+            Self::Voice => 1,
+            Self::SafetyAndPrivacy => 2,
+            Self::MemoryAndSkills => 3,
+            Self::CostLedger => 4,
+            Self::Appearance => 5,
+        }
+    }
+}
+
 /// Microphone activation mode for hands-free vs push-to-talk operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MicMode {
@@ -1197,5 +1242,504 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("reload shortcuts: {e}"));
         assert!(vm_reload.step_status.contains("Reloaded 1 shortcut(s)"));
+    }
+
+    #[test]
+    fn v022_item2_amber_red_bar_tone_persistent_draggable_annotations_and_zero_cost_guide() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine.clone(),
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+
+        // 1) Neutral by default
+        let vm = ctrl.refresh(1000).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(vm.bar_tone, crate::HudBarTone::Neutral);
+
+        // 2) Red on failure, Neutral after GlobalInterrupt, Amber when waiting for confirmation
+        ctrl.apply_multistep_progress(&pony_vesper_core::AgentProgressEvent::Failed {
+            reason: "upstream error".into(),
+        });
+        assert_eq!(
+            ctrl.refresh(1001)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
+            crate::HudBarTone::Red
+        );
+        let vm_cleared = ctrl
+            .handle_command(HudCommand::GlobalInterrupt, 1002)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(vm_cleared.bar_tone, crate::HudBarTone::Neutral);
+        assert!(!vm_cleared.thinking_harder);
+
+        let _ = engine.evaluate_and_execute(
+            pony_vesper_safety::Action::RunCommand {
+                program: "ls".into(),
+                args: vec![],
+            },
+            pony_vesper_safety::TriggerSource::TextUi,
+            1002,
+        );
+        assert_eq!(
+            ctrl.refresh(1002)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
+            crate::HudBarTone::Amber
+        );
+        let _ = ctrl
+            .handle_command(HudCommand::RejectConfirmation, 1002)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            ctrl.refresh(1002)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
+            crate::HudBarTone::Neutral
+        );
+
+        // 3) Adaptive black/white contrast & persistent draggable/dismissible drawings (up to 100)
+        assert_eq!(crate::adaptive_contrast_rgb(250, 250, 250), 0x111111);
+        assert_eq!(crate::adaptive_contrast_rgb(15, 18, 24), 0xFFFFFF);
+        assert_eq!(crate::MAX_OVERLAY_ANNOTATIONS, 100);
+
+        let shield = pony_vesper_safety::PrivacyShield::default();
+        let id = ctrl.overlay_canvas_mut().push_persistent(
+            crate::OverlayRect {
+                x: 100,
+                y: 200,
+                width: 80,
+                height: 40,
+            },
+            "Click here",
+            0xFFFFFF,
+            &shield,
+        );
+        ctrl.overlay_canvas_mut().prune_expired(9_999_999_999);
+        assert_eq!(ctrl.overlay_canvas().annotations().len(), 1);
+
+        let _ = ctrl
+            .handle_command(
+                HudCommand::MoveAnnotation {
+                    id,
+                    dx: 25,
+                    dy: -10,
+                },
+                1003,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.x, 125);
+        assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.y, 190);
+
+        let _ = ctrl
+            .handle_command(HudCommand::DismissAnnotation { id }, 1004)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ctrl.overlay_canvas().annotations().is_empty());
+
+        // 4) $0 local Guide navigation (next / back / done) and "clear the drawings"
+        ctrl.start_guide_session(vec![
+            pony_vesper_core::GuideAnnotation {
+                kind: pony_vesper_core::AnnotationKind::HighlightBox,
+                x: 10,
+                y: 20,
+                width: 50,
+                height: 30,
+                label: "Step 1".into(),
+                color_hex: 0,
+            },
+            pony_vesper_core::GuideAnnotation {
+                kind: pony_vesper_core::AnnotationKind::Arrow,
+                x: 80,
+                y: 90,
+                width: 50,
+                height: 30,
+                label: "Step 2".into(),
+                color_hex: 0,
+            },
+        ]);
+        let g1 = ctrl.refresh(1005).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g1.guide_step_index, Some(0));
+        assert_eq!(g1.guide_step_total, 2);
+
+        let g2 = ctrl
+            .handle_command(HudCommand::SubmitText("next".into()), 1006)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g2.guide_step_index, Some(1));
+        assert!(g2.step_status.contains("Guide 2/2"));
+
+        let g_back = ctrl
+            .handle_command(HudCommand::SubmitText("上一步".into()), 1007)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g_back.guide_step_index, Some(0));
+
+        let g_done = ctrl
+            .handle_command(HudCommand::SubmitText("done".into()), 1008)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(g_done.guide_step_index, None);
+        assert_eq!(g_done.guide_step_total, 0);
+
+        let _ = ctrl.overlay_canvas_mut().push_persistent(
+            crate::OverlayRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            "Keep",
+            0xFFFFFF,
+            &shield,
+        );
+        let cleared = ctrl
+            .handle_command(HudCommand::SubmitText("clear the drawings".into()), 1009)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ctrl.overlay_canvas().annotations().is_empty());
+        assert_eq!(cleared.step_status, "Drawings cleared");
+    }
+
+    #[test]
+    fn v022_item4_ui_meta_controls_mute_tts_effort_and_memory() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine.clone(),
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+        let vm_mute = ctrl
+            .handle_command(HudCommand::SubmitText("stop talking back".into()), 10)
+            .unwrap_or_else(|e| panic!("mute meta failed: {e}"));
+        assert!(vm_mute.tts_muted);
+        assert!(ctrl.is_tts_muted());
+
+        let vm_low = ctrl
+            .handle_command(HudCommand::SubmitText("lower your effort".into()), 11)
+            .unwrap_or_else(|e| panic!("effort meta failed: {e}"));
+        assert_eq!(vm_low.reasoning_effort_label, "Low");
+
+        let _ = ctrl
+            .handle_command(
+                HudCommand::SubmitText("remember that I use vim keybindings".into()),
+                12,
+            )
+            .unwrap_or_else(|e| panic!("remember meta failed: {e}"));
+        assert_eq!(
+            ctrl.engine_arc().meta_notes(),
+            vec!["I use vim keybindings"]
+        );
+
+        let _ = ctrl
+            .handle_command(HudCommand::SubmitText("forget vim".into()), 13)
+            .unwrap_or_else(|e| panic!("forget meta failed: {e}"));
+        assert!(ctrl.engine_arc().meta_notes().is_empty());
+
+        let vm_unmute = ctrl
+            .handle_command(HudCommand::SubmitText("start talking back".into()), 14)
+            .unwrap_or_else(|e| panic!("unmute meta failed: {e}"));
+        assert!(!vm_unmute.tts_muted);
+    }
+
+    #[test]
+    fn open_settings_resets_active_tab_to_model_and_keys() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item7-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+        let opened = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_050)
+            .unwrap_or_else(|e| panic!("open settings failed: {e}"));
+        assert!(opened.settings_open);
+        assert_eq!(opened.active_settings_tab, SettingsTab::ModelAndKeys);
+
+        let moved = ctrl
+            .handle_command(
+                HudCommand::SelectSettingsTab(SettingsTab::CostLedger),
+                2_051,
+            )
+            .unwrap_or_else(|e| panic!("select tab failed: {e}"));
+        assert_eq!(moved.active_settings_tab, SettingsTab::CostLedger);
+
+        let closed = ctrl
+            .handle_command(HudCommand::CloseSettings, 2_052)
+            .unwrap_or_else(|e| panic!("close settings failed: {e}"));
+        assert!(!closed.settings_open);
+
+        let reopened = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_053)
+            .unwrap_or_else(|e| panic!("reopen settings failed: {e}"));
+        assert!(reopened.settings_open);
+        assert_eq!(reopened.active_settings_tab, SettingsTab::ModelAndKeys);
+    }
+
+    #[test]
+    fn v022_item9_mascot_moods_toggle_and_vector_frame_animation() {
+        use crate::{
+            MascotMood, OverlayFrameAnimation, OverlayRect, MAX_ANIMATION_FRAMES,
+            MAX_FRAME_INTERVAL_MS, MIN_FRAME_INTERVAL_MS,
+        };
+        use pony_vesper_core::{AgentState, AnnotationKind};
+        use pony_vesper_voice::VoiceState;
+
+        assert_eq!(
+            MascotMood::derive(&AgentState::Idle, VoiceState::Sleeping, false, false),
+            MascotMood::Sleeping
+        );
+        assert_eq!(
+            MascotMood::derive(
+                &AgentState::Listening,
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                false
+            ),
+            MascotMood::Listening
+        );
+        assert_eq!(
+            MascotMood::derive(
+                &AgentState::Planning { retries: 0 },
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                true
+            ),
+            MascotMood::Thinking
+        );
+        assert_eq!(
+            MascotMood::derive(
+                &AgentState::Executing { generation_id: 1 },
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                true
+            ),
+            MascotMood::Working
+        );
+        assert_eq!(
+            MascotMood::derive(
+                &AgentState::Paused,
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                false
+            ),
+            MascotMood::Asking
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Idle, VoiceState::Sleeping, true, false),
+            MascotMood::Asking
+        );
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item9-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy.clone(),
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+
+        let initial = ctrl
+            .refresh(3_000)
+            .unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert!(initial.mascot_enabled);
+        assert_eq!(initial.mascot_mood, MascotMood::Sleeping);
+        let disabled = ctrl
+            .handle_command(HudCommand::SetMascotEnabled(false), 3_001)
+            .unwrap_or_else(|e| panic!("disable mascot: {e}"));
+        assert!(!disabled.mascot_enabled);
+
+        let raw_frames: Vec<_> = (0..(MAX_ANIMATION_FRAMES + 10))
+            .map(|i| {
+                (
+                    AnnotationKind::HighlightBox,
+                    OverlayRect {
+                        x: i as i32,
+                        y: 10,
+                        width: 40,
+                        height: 20,
+                    },
+                    0xFFFFFF,
+                    format!("frame {i} sk-1234567890abcdefghijklmnop"),
+                )
+            })
+            .collect();
+        let anim = OverlayFrameAnimation::new(raw_frames, 5, true, 1_000, &privacy);
+        assert_eq!(anim.frame_count(), MAX_ANIMATION_FRAMES);
+        assert_eq!(anim.frame_interval_ms(), MIN_FRAME_INTERVAL_MS);
+        let f0 = anim
+            .frame_at(1_000)
+            .unwrap_or_else(|| panic!("expected frame 0"));
+        assert!(!f0.label_redacted.contains("sk-1234567890"));
+        assert_eq!(
+            anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * 2),
+            Some(2)
+        );
+        assert_eq!(
+            anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * (MAX_ANIMATION_FRAMES as u64)),
+            Some(0)
+        );
+
+        let oneshot = OverlayFrameAnimation::new(
+            vec![
+                (
+                    AnnotationKind::Arrow,
+                    OverlayRect {
+                        x: 0,
+                        y: 0,
+                        width: 10,
+                        height: 10,
+                    },
+                    0x111111,
+                    "a".into(),
+                ),
+                (
+                    AnnotationKind::Arrow,
+                    OverlayRect {
+                        x: 5,
+                        y: 5,
+                        width: 10,
+                        height: 10,
+                    },
+                    0x111111,
+                    "b".into(),
+                ),
+            ],
+            99_999,
+            false,
+            500,
+            &privacy,
+        );
+        assert_eq!(oneshot.frame_interval_ms(), MAX_FRAME_INTERVAL_MS);
+        assert_eq!(
+            oneshot.current_frame_index(500 + MAX_FRAME_INTERVAL_MS * 10),
+            Some(1)
+        );
+
+        ctrl.set_overlay_frame_animation(anim);
+        let with_anim = ctrl
+            .refresh(3_002)
+            .unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert_eq!(
+            with_anim.overlay_animation_frame_count,
+            MAX_ANIMATION_FRAMES
+        );
+
+        let cleared = ctrl
+            .handle_command(HudCommand::ClearAnnotations, 3_003)
+            .unwrap_or_else(|e| panic!("clear: {e}"));
+        assert_eq!(cleared.overlay_animation_frame_count, 0);
     }
 }

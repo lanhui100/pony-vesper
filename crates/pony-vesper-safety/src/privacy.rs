@@ -87,6 +87,8 @@ pub enum PrivacyError {
     InvalidScreenshotBuffer { expected: usize, actual: usize },
     /// Sensitive region lies completely out of bounds or overflows.
     InvalidMaskRegion,
+    /// DRM-protected media playback detected; screen capture paused to avoid HDCP blackout.
+    ProtectedMediaPlayback { reason: String },
 }
 
 impl fmt::Display for PrivacyError {
@@ -108,6 +110,12 @@ impl fmt::Display for PrivacyError {
                 write!(
                     f,
                     "privacy shield fail-closed: invalid mask region coordinates"
+                )
+            }
+            Self::ProtectedMediaPlayback { reason } => {
+                write!(
+                    f,
+                    "privacy shield paused screen capture for protected media: {reason}"
                 )
             }
         }
@@ -290,6 +298,68 @@ impl PrivacyShield {
         if !normalized.is_empty() && !self.excluded_domains.contains(&normalized) {
             self.excluded_domains.push(normalized);
         }
+    }
+
+    /// Returns `Some(reason)` if the active window or browser domain is playing DRM-protected
+    /// video (e.g. Apple TV, Netflix, Prime Video, HBO Max, Disney+, Hulu), signalling that
+    /// screen capture should be paused to avoid triggering HDCP blackout.
+    pub fn is_protected_media_window(
+        &self,
+        win: &WindowIdentity,
+        url_domain: Option<&str>,
+    ) -> Option<String> {
+        const DRM_APP_TOKENS: &[&str] = &[
+            "appletv",
+            "com.apple.tv",
+            "netflix",
+            "primevideo",
+            "prime video",
+            "hbomax",
+            "disneyplus",
+            "disney+",
+        ];
+        const DRM_DOMAINS: &[&str] = &[
+            "tv.apple.com",
+            "netflix.com",
+            "primevideo.com",
+            "hbomax.com",
+            "max.com",
+            "disneyplus.com",
+            "hulu.com",
+            "peacocktv.com",
+            "paramountplus.com",
+            "crunchyroll.com",
+        ];
+
+        let proc_lower = win.process_path.to_ascii_lowercase();
+        let file_name = proc_lower.rsplit(['/', '\\']).next().unwrap_or(&proc_lower);
+        let title_lower = win.window_title.to_ascii_lowercase();
+        let bundle_lower = win
+            .bundle_id
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        for tok in DRM_APP_TOKENS {
+            if file_name.contains(tok) || bundle_lower.contains(tok) || title_lower.contains(tok) {
+                return Some(format!("protected media app/window ({tok})"));
+            }
+        }
+        if file_name == "tv" || file_name == "tv.exe" {
+            return Some("protected media app (Apple TV)".to_string());
+        }
+
+        if let Some(raw_domain) = url_domain {
+            let host = Self::normalize_domain_host(raw_domain);
+            if !host.is_empty() {
+                for d in DRM_DOMAINS {
+                    if host == *d || host.ends_with(&format!(".{d}")) {
+                        return Some(format!("protected media domain ({d})"));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Returns true if `domain` matches an excluded banking, payment, auth, or password-manager
