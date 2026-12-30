@@ -16,11 +16,13 @@ pub(crate) mod vision;
 pub(crate) mod watch;
 
 pub use agent::{
-    detect_unsaved_work_dialog, split_terminal_type_and_enter, AgentEngine, AgentProgressEvent,
-    MAX_META_NOTES,
-    CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
-    DEFAULT_MAX_MULTISTEP_TURNS, MAX_CONSECUTIVE_STEP_ERRORS, MAX_MULTISTEP_TURNS,
-    MAX_TRANSIENT_LLM_RETRIES,
+    detect_date_field_spec, detect_unsaved_work_dialog, expand_segmented_date_type_actions,
+    harden_legacy_console_long_text, is_windows_legacy_console_process,
+    normalize_date_segments_for_spec, split_terminal_type_and_enter,
+    verify_date_field_placeholder_replaced, AgentEngine, AgentProgressEvent, CoreError,
+    DateFieldSpec, DateInputOrder, ExecutionOutcome, HudSnapshot, PausedGoal,
+    DEFAULT_MAX_MULTISTEP_TURNS, LEGACY_CONSOLE_CHUNK_CHARS, MAX_CONSECUTIVE_STEP_ERRORS,
+    MAX_META_NOTES, MAX_MULTISTEP_TURNS, MAX_TRANSIENT_LLM_RETRIES,
 };
 pub use cost::{
     CostError, CostGuard, CostHistorySummary, CostReservation, CostSnapshot, DailyProviderCost,
@@ -1577,5 +1579,118 @@ mod tests {
         assert!(hist90.by_provider.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v022_item8_web_form_date_segmented_input_and_placeholder_verification() {
+        use pony_vesper_platform::UiTreeSnapshot;
+        use pony_vesper_safety::TargetContext;
+        let mut tree = UiTreeSnapshot {
+            context: TargetContext {
+                pid: 42,
+                window_id: 7,
+                process_path: "/usr/bin/chromium".into(),
+                window_title: "Booking Form - Chromium".into(),
+                url_domain: Some("example.com".into()),
+                element_role: Some("textbox".into()),
+                element_label: Some("Departure Date mm/dd/yyyy".into()),
+                is_password_field: false,
+                ui_state_hash: "123".into(),
+            },
+            nodes: vec![
+                UiNode {
+                    role: "textbox".into(),
+                    label: "Departure Date mm/dd/yyyy".into(),
+                    is_password_field: false,
+                    bounds: (10, 20, 180, 32),
+                },
+                UiNode {
+                    role: "textbox".into(),
+                    label: "Password mm/dd/yyyy".into(),
+                    is_password_field: true,
+                    bounds: (10, 60, 180, 32),
+                },
+            ],
+            untrusted_source: true,
+        };
+        let spec = detect_date_field_spec(&tree)
+            .unwrap_or_else(|| panic!("expected date field spec"));
+        assert_eq!(spec.order, DateInputOrder::MonthDayYear);
+        assert_eq!(spec.placeholder, "mm/dd/yyyy");
+
+        // ISO input converts cleanly to MM / DD / YYYY segments
+        let segs = normalize_date_segments_for_spec("2026-12-30", &spec)
+            .unwrap_or_else(|| panic!("expected valid ISO date segments"));
+        assert_eq!(segs, ["12".to_string(), "30".to_string(), "2026".to_string()]);
+
+        // Leap year validation: 2024-02-29 valid, 2026-02-29 rejected
+        assert!(normalize_date_segments_for_spec("2024-02-29", &spec).is_some());
+        assert!(normalize_date_segments_for_spec("2026-02-29", &spec).is_none());
+        assert!(normalize_date_segments_for_spec("2026-13-01", &spec).is_none());
+        assert!(normalize_date_segments_for_spec("not-a-date", &spec).is_none());
+
+        // Expands matching TypeText into 3 sequential segment actions, leaving non-date text untouched
+        let expanded = expand_segmented_date_type_actions(
+            vec![
+                Action::TypeText { text: "2026-12-30".into() },
+                Action::TypeText { text: "hello world".into() },
+            ],
+            Some(&spec),
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                Action::TypeText { text: "12".into() },
+                Action::TypeText { text: "30".into() },
+                Action::TypeText { text: "2026".into() },
+                Action::TypeText { text: "hello world".into() },
+            ]
+        );
+
+        // Placeholder verification fails while mm/dd/yyyy is still present
+        assert!(!verify_date_field_placeholder_replaced(&tree, &segs));
+
+        // Once replaced with actual typed segments, verification succeeds
+        tree.nodes[0].label = "Departure Date 12/30/2026".into();
+        assert!(verify_date_field_placeholder_replaced(&tree, &segs));
+
+        // Focusing a non-date element suppresses date detection even if another node has mm/dd/yyyy
+        tree.nodes[0].label = "Departure Date mm/dd/yyyy".into();
+        tree.context.element_label = Some("Search flights".into());
+        assert!(detect_date_field_spec(&tree).is_none());
+    }
+
+    #[test]
+    fn v022_item8_windows_legacy_console_long_text_hardening() {
+        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\conhost.exe"));
+        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\cmd.exe"));
+        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(!is_windows_legacy_console_process(r"C:\Program Files\WindowsApps\wt.exe"));
+        assert!(!is_windows_legacy_console_process("/usr/bin/alacritty"));
+
+        // 70-char text with multibyte Unicode must split into 32 + 32 + 6 without panicking
+        let long_text = format!("{}你好世界12", "a".repeat(64));
+        let hardened = harden_legacy_console_long_text(
+            vec![Action::TypeText { text: long_text.clone() }],
+            true,
+        );
+        assert_eq!(hardened.len(), 3);
+        let mut reassembled = String::new();
+        for act in &hardened {
+            if let Action::TypeText { text } = act {
+                assert!(text.chars().count() <= LEGACY_CONSOLE_CHUNK_CHARS);
+                reassembled.push_str(text);
+            } else {
+                panic!("expected TypeText chunk");
+            }
+        }
+        assert_eq!(reassembled, long_text);
+
+        // Non-legacy console leaves text unchunked
+        let untouched = harden_legacy_console_long_text(
+            vec![Action::TypeText { text: long_text.clone() }],
+            false,
+        );
+        assert_eq!(untouched.len(), 1);
     }
 }

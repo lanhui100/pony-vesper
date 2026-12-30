@@ -101,6 +101,242 @@ pub fn split_terminal_type_and_enter(actions: Vec<Action>, is_terminal: bool) ->
     out
 }
 
+/// Maximum characters per `TypeText` chunk when targeting Windows legacy console hosts
+/// (`conhost.exe`, `cmd.exe`, `powershell.exe`) to prevent dropped characters.
+pub const LEGACY_CONSOLE_CHUNK_CHARS: usize = 32;
+
+/// Returns `true` when `process_path` refers to a Windows legacy console host
+/// (`conhost.exe`, `cmd.exe`, or `powershell.exe`) that can drop rapid long `SendInput` bursts.
+pub fn is_windows_legacy_console_process(process_path: &str) -> bool {
+    let base = process_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(process_path)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(stem, "conhost" | "cmd" | "powershell")
+}
+
+/// Splits long `TypeText` actions into bounded UTF-8-safe chunks when targeting Windows legacy
+/// consoles so every chunk is individually gated and paced without dropping characters.
+pub fn harden_legacy_console_long_text(actions: Vec<Action>, is_legacy_console: bool) -> Vec<Action> {
+    if !is_legacy_console {
+        return actions;
+    }
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            Action::TypeText { text } => {
+                if text.chars().count() <= LEGACY_CONSOLE_CHUNK_CHARS {
+                    out.push(Action::TypeText { text });
+                } else {
+                    let mut chunk = String::new();
+                    let mut count = 0usize;
+                    for ch in text.chars() {
+                        chunk.push(ch);
+                        count += 1;
+                        if count == LEGACY_CONSOLE_CHUNK_CHARS {
+                            out.push(Action::TypeText {
+                                text: std::mem::take(&mut chunk),
+                            });
+                            count = 0;
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        out.push(Action::TypeText { text: chunk });
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Segment order expected by an HTML/web form date input field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateInputOrder {
+    MonthDayYear,
+    DayMonthYear,
+    YearMonthDay,
+}
+
+/// Detected web form date input placeholder specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateFieldSpec {
+    pub order: DateInputOrder,
+    pub placeholder: String,
+}
+
+fn match_date_placeholder(label_lower: &str) -> Option<(DateInputOrder, &'static str)> {
+    const PATTERNS: &[(&str, DateInputOrder)] = &[
+        ("mm/dd/yyyy", DateInputOrder::MonthDayYear),
+        ("mm-dd-yyyy", DateInputOrder::MonthDayYear),
+        ("dd/mm/yyyy", DateInputOrder::DayMonthYear),
+        ("dd-mm-yyyy", DateInputOrder::DayMonthYear),
+        ("yyyy-mm-dd", DateInputOrder::YearMonthDay),
+        ("yyyy/mm/dd", DateInputOrder::YearMonthDay),
+    ];
+    for &(pat, order) in PATTERNS {
+        if label_lower.contains(pat) {
+            return Some((order, pat));
+        }
+    }
+    None
+}
+
+/// Detects an active non-password web form date field placeholder in `ui_tree`.
+/// Respects the currently focused element (`context.is_password_field` / `context.element_label`)
+/// when available so non-date fields on a page containing a date input are never rewritten.
+pub fn detect_date_field_spec(ui_tree: &UiTreeSnapshot) -> Option<DateFieldSpec> {
+    if ui_tree.context.is_password_field {
+        return None;
+    }
+    if let Some(focused_label) = ui_tree.context.element_label.as_deref() {
+        let lbl_lower = focused_label.to_ascii_lowercase();
+        return match_date_placeholder(&lbl_lower).map(|(order, pat)| DateFieldSpec {
+            order,
+            placeholder: pat.to_string(),
+        });
+    }
+    for node in &ui_tree.nodes {
+        if node.is_password_field {
+            continue;
+        }
+        let lbl_lower = node.label.to_ascii_lowercase();
+        if let Some((order, pat)) = match_date_placeholder(&lbl_lower) {
+            return Some(DateFieldSpec {
+                order,
+                placeholder: pat.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn validate_ymd(year: u16, month: u8, day: u8) -> Option<(u16, u8, u8)> {
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// Parses an ISO (`YYYY-MM-DD` / `YYYY/MM/DD`) or spec-ordered delimited date string into three
+/// zero-padded numeric segments matching `spec.order`, validating calendar bounds (including leap years).
+pub fn normalize_date_segments_for_spec(text: &str, spec: &DateFieldSpec) -> Option<[String; 3]> {
+    let trimmed = text.trim();
+    let sep = if trimmed.contains('-') && !trimmed.contains('/') {
+        '-'
+    } else if trimmed.contains('/') && !trimmed.contains('-') {
+        '/'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let (year, month, day) = if parts[0].len() == 4 && parts[1].len() <= 2 && parts[2].len() <= 2 {
+        let y: u16 = parts[0].parse().ok()?;
+        let m: u8 = parts[1].parse().ok()?;
+        let d: u8 = parts[2].parse().ok()?;
+        validate_ymd(y, m, d)?
+    } else if parts[2].len() == 4 && parts[0].len() <= 2 && parts[1].len() <= 2 {
+        let a: u8 = parts[0].parse().ok()?;
+        let b: u8 = parts[1].parse().ok()?;
+        let y: u16 = parts[2].parse().ok()?;
+        match spec.order {
+            DateInputOrder::MonthDayYear => validate_ymd(y, a, b)?,
+            DateInputOrder::DayMonthYear => validate_ymd(y, b, a)?,
+            DateInputOrder::YearMonthDay => return None,
+        }
+    } else {
+        return None;
+    };
+
+    let y_s = format!("{year:04}");
+    let m_s = format!("{month:02}");
+    let d_s = format!("{day:02}");
+    Some(match spec.order {
+        DateInputOrder::MonthDayYear => [m_s, d_s, y_s],
+        DateInputOrder::DayMonthYear => [d_s, m_s, y_s],
+        DateInputOrder::YearMonthDay => [y_s, m_s, d_s],
+    })
+}
+
+/// Expands date-formatted `TypeText` actions into three zero-padded numeric segment `TypeText`
+/// actions when an active web form date field placeholder is detected.
+pub fn expand_segmented_date_type_actions(
+    actions: Vec<Action>,
+    date_spec: Option<&DateFieldSpec>,
+) -> Vec<Action> {
+    let Some(spec) = date_spec else {
+        return actions;
+    };
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            Action::TypeText { text } => {
+                if let Some(segments) = normalize_date_segments_for_spec(&text, spec) {
+                    for seg in segments {
+                        out.push(Action::TypeText { text: seg });
+                    }
+                } else {
+                    out.push(Action::TypeText { text });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Verifies after typing that the date field placeholder (`mm/dd/yyyy`, etc.) has been replaced
+/// and all three expected numeric segments are present in a non-password accessibility node.
+pub fn verify_date_field_placeholder_replaced(
+    ui_tree: &UiTreeSnapshot,
+    expected_segments: &[String; 3],
+) -> bool {
+    let mut found_expected = false;
+    for node in &ui_tree.nodes {
+        if node.is_password_field {
+            continue;
+        }
+        let lbl_lower = node.label.to_ascii_lowercase();
+        if match_date_placeholder(&lbl_lower).is_some() {
+            return false;
+        }
+        if expected_segments.iter().all(|seg| node.label.contains(seg.as_str())) {
+            found_expected = true;
+        }
+    }
+    found_expected
+}
+
 /// Live progress events emitted during multi-step Observe -> Plan -> Act -> Verify execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentProgressEvent {
@@ -1584,6 +1820,12 @@ impl AgentEngine {
                 resp.all_actions(),
                 is_terminal_process(&ui_tree.context.process_path),
             );
+            let actions = harden_legacy_console_long_text(
+                actions,
+                is_windows_legacy_console_process(&ui_tree.context.process_path),
+            );
+            let date_spec = detect_date_field_spec(&ui_tree);
+            let actions = expand_segmented_date_type_actions(actions, date_spec.as_ref());
             let annotations: Vec<GuideAnnotation> = resp
                 .annotations
                 .iter()
