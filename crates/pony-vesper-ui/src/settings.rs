@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use pony_vesper_core::is_zdr_verified_endpoint;
+use pony_vesper_core::{is_loopback_endpoint, is_zdr_allowed_endpoint};
 
 pub const MIN_DAILY_BUDGET_MICROS: u64 = 10_000; // $0.01
 pub const MAX_DAILY_BUDGET_MICROS: u64 = 100_000_000; // $100.00
@@ -107,20 +107,7 @@ fn is_safe_endpoint_url(url: &str) -> bool {
         let authority = rest.split('/').next().unwrap_or("");
         return !authority.is_empty() && !authority.contains('@');
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return false;
-        }
-        let lower = authority.to_ascii_lowercase();
-        let host = if lower.starts_with("[::1]") {
-            "[::1]"
-        } else {
-            lower.split(':').next().unwrap_or("")
-        };
-        return matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    }
-    false
+    is_loopback_endpoint(url)
 }
 
 fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
@@ -143,7 +130,7 @@ fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
     if !is_safe_endpoint_url(draft.endpoint_url.trim()) {
         return Err(SettingsError::UnsafeEndpointUrl);
     }
-    if draft.zero_data_retention && !is_zdr_verified_endpoint(draft.endpoint_url.trim()) {
+    if draft.zero_data_retention && !is_zdr_allowed_endpoint(draft.endpoint_url.trim()) {
         return Err(SettingsError::EndpointNotZdrVerified);
     }
     Ok(())
@@ -177,6 +164,16 @@ mod tests {
             SettingsViewModel::from_masked(bad, 42),
             Err(SettingsError::EndpointNotZdrVerified)
         );
+
+        let local_zdr = SettingsDraft {
+            endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5-vl:7b".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+        };
+        assert!(SettingsViewModel::from_masked(local_zdr, 42).is_ok());
 
         let good = SettingsDraft {
             endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),

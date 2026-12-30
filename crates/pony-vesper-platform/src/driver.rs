@@ -245,6 +245,11 @@ pub trait PlatformDriver: Send + Sync {
     fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
         None
     }
+    /// Returns the current cursor position `(x, y)` in screenshot-buffer coordinates
+    /// (relative to the virtual desktop origin on multi-monitor setups), or `None` if unavailable.
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// RAII guard guaranteeing held keys/mouse buttons are always released on Drop,

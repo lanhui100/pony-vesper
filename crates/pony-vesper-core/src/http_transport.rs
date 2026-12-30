@@ -15,9 +15,10 @@ use pony_vesper_safety::{Action, MouseButton, PrivacyShield, Redacted};
 
 use crate::json::{parse_json, JsonValue};
 use crate::llm::{
-    is_zdr_verified_endpoint, strip_url_query_and_fragment, AnnotationKind, GuideAnnotation,
-    LlmError, LlmPlanRequest, LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig,
-    MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS,
+    allows_empty_api_key, is_loopback_endpoint, is_zdr_allowed_endpoint,
+    strip_url_query_and_fragment, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest,
+    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig, MAX_ANNOTATIONS_PER_TURN,
+    MAX_BATCH_ACTIONS,
 };
 use crate::vision::EncodedVisionFrame;
 
@@ -78,20 +79,7 @@ fn is_safe_transport_scheme(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return false;
-        }
-        let lower = authority.to_ascii_lowercase();
-        let host = if lower.starts_with("[::1]") {
-            "[::1]"
-        } else {
-            lower.split(':').next().unwrap_or("")
-        };
-        return matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    }
-    false
+    is_loopback_endpoint(url)
 }
 
 /// Encodes a validated `LlmPlanRequest` into a provider-specific JSON wire request.
@@ -99,13 +87,17 @@ pub fn encode_wire_request(
     provider: &ProviderConfig,
     req: &LlmPlanRequest,
 ) -> Result<WireHttpRequest, LlmError> {
-    if provider.api_key.expose().trim().is_empty() {
+    let api_key_empty = provider.api_key.expose().trim().is_empty();
+    let keyless_loopback = provider.kind == LlmProviderKind::CustomOpenAiCompatible
+        && is_loopback_endpoint(&req.endpoint_url)
+        && allows_empty_api_key(provider);
+    if api_key_empty && !keyless_loopback {
         return Err(LlmError::EmptyApiKey);
     }
 
     // Defense-in-depth: re-verify ZDR endpoint at transport layer.
     let zdr_active = provider.zero_data_retention || req.zdr_policy.is_some();
-    if zdr_active && !is_zdr_verified_endpoint(&req.endpoint_url) {
+    if zdr_active && !is_zdr_allowed_endpoint(&req.endpoint_url) {
         return Err(LlmError::ZdrEndpointRejected {
             endpoint: strip_url_query_and_fragment(&req.endpoint_url),
         });
@@ -191,10 +183,12 @@ pub fn encode_wire_request(
             )
         }
         LlmProviderKind::OpenAi | LlmProviderKind::CustomOpenAiCompatible => {
-            headers.push((
-                "Authorization".into(),
-                Redacted::new(format!("Bearer {}", provider.api_key.expose())),
-            ));
+            if !api_key_empty {
+                headers.push((
+                    "Authorization".into(),
+                    Redacted::new(format!("Bearer {}", provider.api_key.expose())),
+                ));
+            }
             let store_field = if zdr_active { r#","store":false"# } else { "" };
             format!(
                 r#"{{"model":{model},"max_tokens":{max_tokens},"messages":[{{"role":"system","content":{sys}}},{{"role":"user","content":{user}}}]{store_field}}}"#,

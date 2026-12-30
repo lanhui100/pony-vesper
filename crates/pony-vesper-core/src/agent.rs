@@ -15,7 +15,7 @@ use pony_vesper_safety::{
 
 use crate::cost::{CostError, CostGuard, CostSnapshot};
 use crate::llm::{
-    build_multimodal_plan_request, is_zdr_verified_endpoint, strip_url_query_and_fragment,
+    build_multimodal_plan_request, is_zdr_allowed_endpoint, strip_url_query_and_fragment,
     GuideAnnotation, LlmError, LlmTransport, ProviderConfig, StepHistoryEntry,
 };
 use crate::router::{FastPathCommand, FastPathPreview, FastPathRouter, UndoError, UndoStack};
@@ -283,7 +283,7 @@ impl AgentEngine {
 
     /// Updates runtime LLM provider settings while re-enforcing ZDR endpoint validation.
     pub fn update_provider_config(&self, cfg: ProviderConfig) -> Result<(), CoreError> {
-        if cfg.zero_data_retention && !is_zdr_verified_endpoint(&cfg.endpoint_url) {
+        if cfg.zero_data_retention && !is_zdr_allowed_endpoint(&cfg.endpoint_url) {
             return Err(CoreError::Llm(LlmError::ZdrEndpointRejected {
                 endpoint: strip_url_query_and_fragment(&cfg.endpoint_url),
             }));
@@ -732,6 +732,7 @@ impl AgentEngine {
         F: FnMut(AgentProgressEvent),
     {
         let mut last_screen_changed = true;
+        let mut consecutive_no_change_steps: u8 = 0;
         let mut steps_executed = 0usize;
 
         for step_idx in 0..(max_steps as usize) {
@@ -800,38 +801,92 @@ impl AgentEngine {
             } else {
                 ResolutionMode::Detail
             };
+            let cursor_pos = self.platform.cursor_position();
+            let remaining = max_steps.saturating_sub(step_idx as u8);
             let vision_frame = match self.platform.capture_screenshot(&self.privacy, None) {
                 Ok(buf) => {
-                    let encoded = if is_deictic {
-                        crate::vision::encode_closeup_for_llm(
-                            &buf,
-                            buf.width / 2,
-                            buf.height / 2,
-                            640,
-                            480,
-                        )
-                    } else {
-                        encode_screenshot_for_llm(&buf, res_mode, None)
-                    };
-                    match encoded {
-                        Ok(frame) => {
-                            let changed = screen_changed(
-                                last_dhash,
-                                frame.dhash,
-                                DEFAULT_SCREEN_CHANGE_THRESHOLD,
-                            );
-                            last_screen_changed = changed;
-                            last_dhash = Some(frame.dhash);
-                            on_progress(AgentProgressEvent::VisionCaptured {
+                    let pre_dhash = crate::vision::compute_frame_dhash(&buf).ok();
+                    let changed = pre_dhash
+                        .map(|dh| screen_changed(last_dhash, dh, DEFAULT_SCREEN_CHANGE_THRESHOLD))
+                        .unwrap_or(true);
+                    last_screen_changed = changed;
+                    if let Some(dh) = pre_dhash {
+                        last_dhash = Some(dh);
+                    }
+
+                    if step_idx > 0 && !changed && !is_deictic {
+                        consecutive_no_change_steps = consecutive_no_change_steps.saturating_add(1);
+                        on_progress(AgentProgressEvent::VisionCaptured {
+                            step: step_idx + 1,
+                            width: 0,
+                            height: 0,
+                            png_bytes: 0,
+                            screen_changed: false,
+                        });
+                        if consecutive_no_change_steps >= 3 {
+                            let pause_reason =
+                                "No screen change after 3 consecutive steps".to_string();
+                            {
+                                let mut inner =
+                                    self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                                inner.last_reply = pause_reason.clone();
+                                inner.paused_goal = Some(PausedGoal {
+                                    goal: active_goal,
+                                    source,
+                                    step_history,
+                                    remaining_steps: remaining.max(1),
+                                    last_dhash,
+                                    estimated_cost_per_step,
+                                    reason: pause_reason.clone(),
+                                });
+                                if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
+                                    inner.state = next;
+                                }
+                            }
+                            on_progress(AgentProgressEvent::Paused {
+                                reason: pause_reason,
                                 step: step_idx + 1,
-                                width: frame.width,
-                                height: frame.height,
-                                png_bytes: frame.png_bytes,
-                                screen_changed: changed,
                             });
-                            Some(frame)
+                            return self.snapshot(now_utc_secs);
                         }
-                        Err(_) => None,
+                        if consecutive_no_change_steps == 2 {
+                            step_history.push(StepHistoryEntry {
+                                step_index: step_idx.saturating_sub(1),
+                                action_summary: "[VERIFY]".to_string(),
+                                outcome: "Screen unchanged for 2 consecutive steps; verify target or ask user before retrying"
+                                    .to_string(),
+                                screen_changed: false,
+                            });
+                        }
+                        None
+                    } else {
+                        consecutive_no_change_steps = 0;
+                        let encoded = if is_deictic {
+                            let (cx, cy) = match cursor_pos {
+                                Some((x, y)) if buf.width > 0 && buf.height > 0 => (
+                                    x.clamp(0, buf.width.saturating_sub(1) as i32) as u32,
+                                    y.clamp(0, buf.height.saturating_sub(1) as i32) as u32,
+                                ),
+                                _ => (buf.width / 2, buf.height / 2),
+                            };
+                            crate::vision::encode_closeup_for_llm(&buf, cx, cy, 640, 480)
+                        } else {
+                            encode_screenshot_for_llm(&buf, res_mode, cursor_pos)
+                        };
+                        match encoded {
+                            Ok(frame) => {
+                                last_dhash = Some(frame.dhash);
+                                on_progress(AgentProgressEvent::VisionCaptured {
+                                    step: step_idx + 1,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    png_bytes: frame.png_bytes,
+                                    screen_changed: changed,
+                                });
+                                Some(frame)
+                            }
+                            Err(_) => None,
+                        }
                     }
                 }
                 Err(PlatformError::PrivacyBlocked(pe)) => {
@@ -848,7 +903,6 @@ impl AgentEngine {
                     return Err(e);
                 }
             };
-            let remaining = max_steps.saturating_sub(step_idx as u8);
             let req = match build_multimodal_plan_request(
                 &active_cfg,
                 &active_goal,

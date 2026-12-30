@@ -163,6 +163,7 @@ pub struct MockPlatformDriver {
     generation: AtomicU64,
     release_calls: AtomicUsize,
     hotkeys: Mutex<VecDeque<crate::win32_hooks::GlobalHotkeyEvent>>,
+    cursor_pos: Mutex<Option<(i32, i32)>>,
 }
 
 impl Default for MockPlatformDriver {
@@ -231,6 +232,13 @@ impl MockPlatformDriver {
             generation: AtomicU64::new(1),
             release_calls: AtomicUsize::new(0),
             hotkeys: Mutex::new(VecDeque::new()),
+            cursor_pos: Mutex::new(None),
+        }
+    }
+
+    pub fn set_cursor_position(&self, pos: Option<(i32, i32)>) {
+        if let Ok(mut g) = self.cursor_pos.lock() {
+            *g = pos;
         }
     }
 
@@ -445,6 +453,10 @@ impl PlatformDriver for MockPlatformDriver {
 
     fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
         self.hotkeys.lock().ok().and_then(|mut q| q.pop_front())
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        self.cursor_pos.lock().ok().and_then(|g| *g)
     }
 
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {

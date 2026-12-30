@@ -151,9 +151,13 @@ pub fn transition(state: &AgentState, event: AgentEvent) -> Result<AgentState, T
             AgentState::Executing { .. } | AgentState::Confirming { .. },
             AgentEvent::ExecutionFailed { reason },
         ) => Ok(AgentState::Failed { reason }),
-        (AgentState::Executing { .. } | AgentState::Planning { .. }, AgentEvent::HumanPause) => {
-            Ok(AgentState::Paused)
-        }
+        (
+            AgentState::Executing { .. }
+            | AgentState::Planning { .. }
+            | AgentState::Done
+            | AgentState::Listening,
+            AgentEvent::HumanPause,
+        ) => Ok(AgentState::Paused),
         (AgentState::Paused, AgentEvent::Resume) => Ok(AgentState::Listening),
         (
             AgentState::Listening

@@ -809,6 +809,10 @@ impl PlatformDriver for NativePlatformDriver {
         NativePlatformDriver::poll_global_hotkey(self)
     }
 
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        os_backend::cursor_position()
+    }
+
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {
         let tag = match event {
             ObservedInputEvent::MouseMoved { tag, .. }
@@ -894,6 +898,13 @@ mod os_backend {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MouseInput {
         dx: i32,
         dy: i32,
@@ -964,6 +975,7 @@ mod os_backend {
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
@@ -1703,6 +1715,21 @@ mod os_backend {
         send_inputs(&inputs)
     }
 
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        ensure_dpi_aware();
+        let mut pt = Point { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid stack-allocated Win32 POINT struct.
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok == 0 {
+            return None;
+        }
+        // Convert virtual-desktop screen coordinates into screenshot-buffer coordinates
+        // matching `capture_screenshot` (origin = SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN).
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        Some((pt.x.saturating_sub(vx), pt.y.saturating_sub(vy)))
+    }
+
     pub fn release_all_modifiers_and_buttons(tag: u64) -> Result<(), PlatformError> {
         let modifiers = [
             Win32KeySpec {
@@ -1889,6 +1916,10 @@ mod os_backend {
         type_text(key, _tag)
     }
 
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        None
+    }
+
     pub fn release_all_modifiers_and_buttons(_tag: u64) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -2034,6 +2065,10 @@ mod os_backend {
             return Err(PlatformError::Io("xdotool key returned non-zero".into()));
         }
         Ok(())
+    }
+
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        None
     }
 
     pub fn release_all_modifiers_and_buttons(_tag: u64) -> Result<(), PlatformError> {
