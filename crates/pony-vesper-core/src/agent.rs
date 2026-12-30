@@ -897,11 +897,11 @@ impl AgentEngine {
                         if consecutive_no_change_steps == 2
                             && step_history
                                 .last()
-                                .is_none_or(|e| e.action_summary != "[VERIFY]")
+                                .is_none_or(|e| e.action_summary != "VERIFY")
                         {
                             step_history.push(StepHistoryEntry {
                                 step_index: step_idx,
-                                action_summary: "[VERIFY]".to_string(),
+                                action_summary: "VERIFY".to_string(),
                                 outcome: "Screen unchanged for 2 consecutive steps; verify target or ask user before retrying"
                                     .to_string(),
                                 screen_changed: false,

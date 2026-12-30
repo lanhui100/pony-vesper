@@ -214,8 +214,8 @@ pub fn build_multimodal_plan_request(
             untrusted_ui_context.push_str(&format!(
                 "step {}: {} -> {} ({changed})\n",
                 entry.step_index + 1,
-                sanitize_control_chars(&entry.action_summary),
-                sanitize_control_chars(&entry.outcome)
+                escape_untrusted_text(&sanitize_control_chars(&entry.action_summary)),
+                escape_untrusted_text(&sanitize_control_chars(&entry.outcome))
             ));
         }
     }

@@ -161,20 +161,91 @@ fn reject_if_symlink(path: &Path) -> Result<(), SecretError> {
 
 impl SecretStore for FileSecretStore {
     fn get(&self, id: &SecretKeyId) -> Result<Option<Redacted<String>>, SecretError> {
+        use std::io::Read;
+
+        const MAX_SECRET_BYTES: usize = 64 * 1024;
         reject_if_symlink(&self.root_dir)?;
         let path = self.secret_path(id)?;
-        reject_if_symlink(&path)?;
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(Redacted::new(trimmed.to_string())))
-                }
+        let pre_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SecretError::Io(e.to_string())),
+        };
+        if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+            return Err(SecretError::Io(
+                "refusing to operate on symlink or non-regular file in secret store".into(),
+            ));
+        }
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o400_000;
+            const O_NONBLOCK: i32 = 0o4_000;
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0o100_000;
+            const O_NONBLOCK: i32 = 0o4_000;
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_NOFOLLOW: i32 = 0x0100;
+            const O_NONBLOCK: i32 = 0x0004;
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SecretError::Io(e.to_string())),
+        };
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| SecretError::Io(e.to_string()))?;
+        if fd_meta.file_type().is_symlink() || !fd_meta.file_type().is_file() {
+            return Err(SecretError::Io(
+                "opened secret descriptor is not a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+                return Err(SecretError::Io("secret file changed during open".into()));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(SecretError::Io(e.to_string())),
+        }
+
+        let mut buf = Vec::new();
+        let cap = (MAX_SECRET_BYTES as u64).saturating_add(1);
+        Read::take(file, cap)
+            .read_to_end(&mut buf)
+            .map_err(|e| SecretError::Io(e.to_string()))?;
+        if buf.len() > MAX_SECRET_BYTES {
+            return Err(SecretError::Io("secret file exceeds size limit".into()));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|_| SecretError::Io("secret file is not valid UTF-8".into()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Redacted::new(trimmed.to_string())))
         }
     }
 

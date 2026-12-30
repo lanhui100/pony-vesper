@@ -1071,10 +1071,8 @@ impl UiController {
             HudCommand::ApplySettings { draft, new_api_key } => {
                 let mut current_cfg = self.engine.provider_config()?;
                 let next_kind = infer_provider_kind(&draft.endpoint_url);
-                let endpoint_changed = draft.endpoint_url.trim() != current_cfg.endpoint_url.trim();
-                let clear_key_on_switch = endpoint_changed
-                    && (next_kind != current_cfg.kind
-                        || pony_vesper_core::is_loopback_endpoint(draft.endpoint_url.trim()));
+                let clear_key_on_switch = endpoint_origin_key(draft.endpoint_url.trim())
+                    != endpoint_origin_key(current_cfg.endpoint_url.trim());
                 let next_api_key = match new_api_key {
                     Some(candidate) => {
                         let trimmed = candidate.expose().trim().to_string();
@@ -1100,8 +1098,8 @@ impl UiController {
                 let validated_vm = SettingsViewModel::from_masked(draft.clone(), key_len)?;
 
                 current_cfg.kind = next_kind;
-                current_cfg.endpoint_url = draft.endpoint_url.clone();
-                current_cfg.model = draft.model.clone();
+                current_cfg.endpoint_url = draft.endpoint_url.trim().to_string();
+                current_cfg.model = draft.model.trim().to_string();
                 current_cfg.zero_data_retention = draft.zero_data_retention;
                 current_cfg.api_key = next_api_key;
 
@@ -1127,10 +1125,11 @@ impl UiController {
         if let Ok(snap) = self.engine.snapshot(now_utc_secs) {
             self.sync_tray_and_overlay(&snap);
         } else if let Err(err) = self.overlay_window.set_click_through(!self.settings_open) {
+            let safe = self.redact_text(&err.to_string());
             self.diagnostics.emit(
                 DiagLevel::Warn,
                 "pony-vesper-ui",
-                &format!("fallback click_through restore failed: {err}"),
+                &format!("fallback click_through restore failed: {safe}"),
             );
         }
     }
@@ -1314,4 +1313,29 @@ pub fn format_microdollars(micros: u64) -> String {
     let dollars = micros / 1_000_000;
     let rem_ten_thousandths = (micros % 1_000_000) / 100;
     format!("${dollars}.{rem_ten_thousandths:04}")
+}
+
+fn endpoint_origin_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", "443", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", "80", r)
+    } else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let authority = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some((h, tail)) = after_open.split_once(']') {
+            let p = tail.strip_prefix(':').unwrap_or(default_port);
+            (format!("[{h}]"), p)
+        } else {
+            (authority.clone(), default_port)
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p)
+    } else {
+        (authority, default_port)
+    };
+    format!("{scheme}://{host}:{port}")
 }

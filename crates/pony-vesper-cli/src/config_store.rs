@@ -411,13 +411,13 @@ pub fn save_settings(path: &Path, draft: &SettingsDraft) -> Result<(), ConfigSto
 }
 
 fn infer_provider_kind(endpoint_url: &str) -> LlmProviderKind {
-    let host_port = endpoint_url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| endpoint_url.trim().strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let Some(rest) = endpoint_url.trim().strip_prefix("https://") else {
+        return LlmProviderKind::CustomOpenAiCompatible;
+    };
+    let host_port = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    if host_port.contains('@') {
+        return LlmProviderKind::CustomOpenAiCompatible;
+    }
     let host = host_port.strip_suffix(":443").unwrap_or(&host_port);
     match host {
         "openrouter.ai" => LlmProviderKind::OpenRouter,
@@ -430,8 +430,14 @@ fn infer_provider_kind(endpoint_url: &str) -> LlmProviderKind {
 /// Applies a validated `SettingsDraft` onto an `AppConfig` while preserving any
 /// already-loaded `api_key`.
 pub fn apply_settings_draft_to_config(config: &mut AppConfig, draft: SettingsDraft) {
-    config.provider.kind = infer_provider_kind(&draft.endpoint_url);
-    config.provider.endpoint_url = draft.endpoint_url.trim().to_string();
+    let trimmed_endpoint = draft.endpoint_url.trim();
+    if pony_vesper_core::is_loopback_endpoint(trimmed_endpoint)
+        && !pony_vesper_core::is_loopback_endpoint(config.provider.endpoint_url.trim())
+    {
+        config.provider.api_key = pony_vesper_safety::Redacted::new(String::new());
+    }
+    config.provider.kind = infer_provider_kind(trimmed_endpoint);
+    config.provider.endpoint_url = trimmed_endpoint.to_string();
     config.provider.model = draft.model.trim().to_string();
     config.provider.zero_data_retention = draft.zero_data_retention;
     config.daily_budget_micros = draft.daily_budget_micros;

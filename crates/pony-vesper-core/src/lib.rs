@@ -753,7 +753,9 @@ mod tests {
             "step 3 skips unchanged frame"
         );
         assert!(
-            reqs[2].untrusted_ui_context.contains("[VERIFY]"),
+            reqs[2]
+                .untrusted_ui_context
+                .contains("VERIFY -> Screen unchanged"),
             "step 3 must inject [VERIFY] hint after 2 consecutive unchanged steps"
         );
     }
