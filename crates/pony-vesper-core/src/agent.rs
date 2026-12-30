@@ -272,6 +272,7 @@ struct EngineInner {
     router: FastPathRouter,
     reasoning_effort: ReasoningEffort,
     meta_notes: Vec<String>,
+    skills: crate::skills::SkillStore,
     llm_retry_delay_ms: u64,
 }
 
@@ -346,6 +347,7 @@ impl AgentEngine {
                 router: FastPathRouter::new(),
                 reasoning_effort: ReasoningEffort::Normal,
                 meta_notes: Vec::new(),
+                skills: crate::skills::SkillStore::new(),
                 llm_retry_delay_ms: 0,
             }),
         }
@@ -566,6 +568,56 @@ impl AgentEngine {
             .lock()
             .map(|i| i.meta_notes.clone())
             .unwrap_or_default()
+    }
+
+    pub fn save_last_as_skill(
+        &self,
+        raw_name: &str,
+        now_utc_secs: u64,
+    ) -> Result<crate::skills::SavedSkill, &'static str> {
+        let mut inner = self.inner.lock().map_err(|_| "engine lock poisoned")?;
+        inner
+            .skills
+            .save_last_as_skill(raw_name, now_utc_secs, &self.privacy)
+    }
+
+    pub fn delete_skill(&self, raw_name: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|mut i| i.skills.delete_skill(raw_name))
+            .unwrap_or(false)
+    }
+
+    pub fn saved_skills(&self) -> Vec<crate::skills::SavedSkill> {
+        self.inner
+            .lock()
+            .map(|i| i.skills.list_skills())
+            .unwrap_or_default()
+    }
+
+    pub fn pending_skill_suggestion(&self) -> Option<crate::skills::SkillSuggestion> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|i| i.skills.pending_suggestion().cloned())
+    }
+
+    pub fn accept_skill_suggestion(
+        &self,
+        custom_name: Option<&str>,
+        now_utc_secs: u64,
+    ) -> Result<crate::skills::SavedSkill, &'static str> {
+        let mut inner = self.inner.lock().map_err(|_| "engine lock poisoned")?;
+        inner
+            .skills
+            .accept_pending_suggestion(custom_name, now_utc_secs, &self.privacy)
+    }
+
+    pub fn dismiss_skill_suggestion(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|mut i| i.skills.dismiss_pending_suggestion())
+            .unwrap_or(false)
     }
 
     /// Configures the delay (in milliseconds) before retrying a transient LLM transport failure.
@@ -846,6 +898,38 @@ impl AgentEngine {
             return self.snapshot(now_utc_secs);
         }
 
+        let skill_actions = {
+            let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+            inner.skills.resolve_skill(command_text)
+        };
+        if let Some(actions) = skill_actions {
+            let expected_gen = self.platform.current_generation();
+            for act in actions {
+                if self.pause_requested.load(Ordering::SeqCst)
+                    || self.platform.current_generation() != expected_gen
+                {
+                    return Err(CoreError::Platform(
+                        PlatformError::InterruptedStaleGeneration {
+                            expected: expected_gen,
+                            current: self.platform.current_generation(),
+                        },
+                    ));
+                }
+                if matches!(
+                    self.evaluate_and_execute_with_gen(
+                        act,
+                        source,
+                        now_utc_secs,
+                        Some(expected_gen),
+                    )?,
+                    ExecutionOutcome::NeedsConfirmation(_)
+                ) {
+                    return self.snapshot(now_utc_secs);
+                }
+            }
+            return self.snapshot(now_utc_secs);
+        }
+
         if self
             .active_run
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -898,6 +982,7 @@ impl AgentEngine {
         let mut consecutive_no_change_steps: u8 = 0;
         let mut consecutive_step_errors: u8 = 0;
         let mut steps_executed = 0usize;
+        let mut recorded_actions: Vec<Action> = Vec::new();
 
         let is_unsaved_answer = |raw: &str| {
             let trimmed = raw.trim().trim_end_matches(['.', '!', '。', '！']).trim();
@@ -1489,9 +1574,24 @@ impl AgentEngine {
                     return Err(CoreError::InterruptedDuringPlanning);
                 }
                 inner.state = transition(&inner.state, AgentEvent::ResetToIdle)?;
+                let mut final_reply = safe_reply;
+                if !recorded_actions.is_empty() {
+                    if let Some(suggestion) = inner.skills.record_completed_task(
+                        &active_goal,
+                        &recorded_actions,
+                        &self.privacy,
+                    ) {
+                        let tip = format!(
+                            " (Tip: repeated {}x — say 'yes save skill' to save '{}' as a $0 Skill.)",
+                            suggestion.repeat_count, suggestion.suggested_name
+                        );
+                        inner.last_reply.push_str(&tip);
+                        final_reply.push_str(&tip);
+                    }
+                }
                 drop(inner);
                 on_progress(AgentProgressEvent::Completed {
-                    reply: safe_reply,
+                    reply: final_reply,
                     steps_executed,
                 });
                 return self.snapshot(now_utc_secs);
@@ -1537,6 +1637,7 @@ impl AgentEngine {
                 }
 
                 let kind_name = action.kind_name();
+                let action_for_skill = action.clone();
                 match self.evaluate_and_execute_with_gen(
                     action,
                     source,
@@ -1544,6 +1645,17 @@ impl AgentEngine {
                     Some(gen_before_plan),
                 ) {
                     Ok(ExecutionOutcome::Executed { .. }) => {
+                        let live_is_password = self
+                            .platform
+                            .read_ui_tree(&self.privacy)
+                            .map(|t| t.context.is_password_field)
+                            .unwrap_or(true);
+                        if !ui_tree.context.is_password_field
+                            && !live_is_password
+                            && recorded_actions.len() < crate::skills::MAX_SKILL_ACTIONS
+                        {
+                            recorded_actions.push(action_for_skill);
+                        }
                         consecutive_step_errors = 0;
                         steps_executed += 1;
                         on_progress(AgentProgressEvent::ActionExecuted {
@@ -1632,8 +1744,24 @@ impl AgentEngine {
             }
 
             if resp.done {
+                let mut final_reply = safe_reply;
+                if !recorded_actions.is_empty() {
+                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                    if let Some(suggestion) = inner.skills.record_completed_task(
+                        &active_goal,
+                        &recorded_actions,
+                        &self.privacy,
+                    ) {
+                        let tip = format!(
+                            " (Tip: repeated {}x — say 'yes save skill' to save '{}' as a $0 Skill.)",
+                            suggestion.repeat_count, suggestion.suggested_name
+                        );
+                        inner.last_reply.push_str(&tip);
+                        final_reply.push_str(&tip);
+                    }
+                }
                 on_progress(AgentProgressEvent::Completed {
-                    reply: safe_reply,
+                    reply: final_reply,
                     steps_executed,
                 });
                 return self.snapshot(now_utc_secs);

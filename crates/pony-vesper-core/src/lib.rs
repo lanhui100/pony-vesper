@@ -8,6 +8,7 @@ pub(crate) mod llm;
 pub(crate) mod router;
 pub(crate) mod secrets;
 pub(crate) mod shortcuts;
+pub(crate) mod skills;
 pub(crate) mod state_machine;
 pub(crate) mod update;
 pub(crate) mod vision;
@@ -41,6 +42,10 @@ pub use router::{
     MAX_UNDO_ENTRIES,
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
+pub use skills::{
+    parse_skill_voice_command, SavedSkill, SkillStore, SkillSuggestion, SkillVoiceCommand,
+    MAX_SAVED_SKILLS, MAX_SKILL_ACTIONS, MAX_TRACKED_TASK_PATTERNS, SKILL_SUGGEST_THRESHOLD,
+};
 pub use shortcuts::{
     parse_meta_control_command, MetaControlCommand,
     is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, parse_watch_command,
@@ -1409,5 +1414,81 @@ mod tests {
         assert!(!notes[0].contains("sk-secret"));
         assert_eq!(engine.forget_meta_note("my key"), 1);
         assert!(engine.meta_notes().is_empty());
+    }
+
+    #[test]
+    fn v022_item5_voice_recorded_skills_and_3x_repetition_suggestion() {
+        assert_eq!(
+            parse_skill_voice_command("save that as a skill called morning standup"),
+            Some(SkillVoiceCommand::SaveLastAs("morning standup".into()))
+        );
+        assert_eq!(
+            parse_skill_voice_command("delete skill morning standup"),
+            Some(SkillVoiceCommand::DeleteSkill("morning standup".into()))
+        );
+        assert_eq!(
+            parse_skill_voice_command("yes save skill"),
+            Some(SkillVoiceCommand::AcceptSuggestion(None))
+        );
+
+        let driver = Arc::new(MockPlatformDriver::new());
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-skills", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver.clone(),
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            Arc::new(MockLlmTransport::new(LlmPlanResponse {
+                done: true,
+                assistant_reply: "Scrolled down".into(),
+                proposed_actions: vec![Action::Scroll {
+                    delta_x: 0,
+                    delta_y: -200,
+                }],
+                ..Default::default()
+            })),
+        );
+
+        for i in 0..3 {
+            let snap = engine
+                .run_multistep_goal(
+                    "check build status",
+                    TriggerSource::VoiceFinal,
+                    1000 + i,
+                    2,
+                    50,
+                    |_| {},
+                )
+                .expect("goal runs");
+            if i < 2 {
+                assert!(engine.pending_skill_suggestion().is_none());
+            } else {
+                let sug = engine
+                    .pending_skill_suggestion()
+                    .expect("3rd repeat should suggest saving a skill");
+                assert_eq!(sug.repeat_count, 3);
+                assert!(snap.last_reply.contains("yes save skill"));
+            }
+        }
+
+        let saved = engine
+            .accept_skill_suggestion(Some("build check"), 1010)
+            .expect("accept suggestion");
+        assert_eq!(saved.name, "build check");
+        assert_eq!(engine.saved_skills().len(), 1);
+        assert!(engine.pending_skill_suggestion().is_none());
+
+        let before_count = driver.executed_action_kinds().len();
+        let _ = engine
+            .run_multistep_goal("run skill build check", TriggerSource::VoiceFinal, 1011, 2, 50, |_| {})
+            .expect("skill playback succeeds");
+        assert_eq!(driver.executed_action_kinds().len(), before_count + 1);
+
+        let saved2 = engine
+            .save_last_as_skill("scroll check", 1012)
+            .expect("save last as skill");
+        assert_eq!(saved2.name, "scroll check");
+        assert!(engine.delete_skill("scroll check"));
+        assert_eq!(engine.saved_skills().len(), 1);
     }
 }

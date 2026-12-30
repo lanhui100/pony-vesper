@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use pony_vesper_core::{
     AgentEngine, AgentProgressEvent, AgentState, AnnotationKind, CoreError, GuideAnnotation,
-    parse_meta_control_command, HudSnapshot, LlmProviderKind, MetaControlCommand,
-    ReasoningEffort,
+    parse_meta_control_command, parse_skill_voice_command, HudSnapshot, LlmProviderKind,
+    MetaControlCommand, ReasoningEffort, SkillVoiceCommand,
 };
 use pony_vesper_platform::{
     GlobalHotkeyEvent, InkCommand, InkOverlayExt, InkShapeKind, NoopInkOverlay, OverlayWindowExt,
@@ -226,6 +226,10 @@ pub struct HudViewModel {
     pub guide_step_index: Option<usize>,
     /// Total steps in the active Guide session (`0` when inactive).
     pub guide_step_total: usize,
+    /// Number of saved `$0` voice-recorded Skills.
+    pub saved_skill_count: usize,
+    /// Active 3x-repetition Skill suggestion prompt, if any.
+    pub pending_skill_suggestion_redacted: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -452,6 +456,60 @@ impl UiController {
             self.step_status = reply.clone();
             self.push_chat(ChatRole::System, &reply);
             return Some(self.refresh(now_utc_secs));
+        }
+
+        if let Some(skill_cmd) = parse_skill_voice_command(text) {
+            let handled_reply = match skill_cmd {
+                SkillVoiceCommand::SaveLastAs(name) => {
+                    match self.engine.save_last_as_skill(&name, now_utc_secs) {
+                        Ok(saved) => Some(format!(
+                            "Saved $0 skill '{}' ({} action(s)).",
+                            self.redact_text(&saved.name),
+                            saved.actions.len()
+                        )),
+                        Err(reason) => Some(reason.to_string()),
+                    }
+                }
+                SkillVoiceCommand::DeleteSkill(name) => {
+                    if self.engine.delete_skill(&name) {
+                        Some(format!("Deleted skill '{}' ($0).", self.redact_text(&name)))
+                    } else {
+                        Some(format!(
+                            "No saved skill named '{}' ($0).",
+                            self.redact_text(&name)
+                        ))
+                    }
+                }
+                SkillVoiceCommand::AcceptSuggestion(custom_name)
+                    if self.engine.pending_skill_suggestion().is_some() =>
+                {
+                    match self
+                        .engine
+                        .accept_skill_suggestion(custom_name.as_deref(), now_utc_secs)
+                    {
+                        Ok(saved) => Some(format!(
+                            "Saved suggested $0 skill '{}' ({} action(s)).",
+                            self.redact_text(&saved.name),
+                            saved.actions.len()
+                        )),
+                        Err(reason) => Some(reason.to_string()),
+                    }
+                }
+                SkillVoiceCommand::DismissSuggestion
+                    if self.engine.pending_skill_suggestion().is_some() =>
+                {
+                    let _ = self.engine.dismiss_skill_suggestion();
+                    Some("Dismissed skill suggestion ($0).".to_string())
+                }
+                _ => None,
+            };
+            if let Some(reply) = handled_reply {
+                self.last_error_active = false;
+                self.push_chat(ChatRole::User, text.trim());
+                self.step_status = reply.clone();
+                self.push_chat(ChatRole::System, &reply);
+                return Some(self.refresh(now_utc_secs));
+            }
         }
 
         match parse_guide_voice_command(text)? {
@@ -1532,6 +1590,13 @@ impl UiController {
             watch_badge: self.engine.watch_status(now_utc_secs),
             guide_step_index: self.guide_session.current_index(),
             guide_step_total: self.guide_session.len(),
+            saved_skill_count: self.engine.saved_skills().len(),
+            pending_skill_suggestion_redacted: self.engine.pending_skill_suggestion().map(|s| {
+                self.redact_text(&format!(
+                    "Save '{}' as a $0 Skill? (repeated {}x)",
+                    s.suggested_name, s.repeat_count
+                ))
+            }),
         }
     }
 }

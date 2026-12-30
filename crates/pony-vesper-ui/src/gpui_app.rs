@@ -243,6 +243,8 @@ impl PonyVesperHudView {
                 watch_badge: None,
                 guide_step_index: None,
                 guide_step_total: 0,
+                saved_skill_count: 0,
+                pending_skill_suggestion_redacted: None,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 
