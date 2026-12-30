@@ -55,6 +55,30 @@ pub fn ink_color_bgr(rgb: u32) -> u32 {
     }
 }
 
+/// Computes the top-left `(x, y)` origin for docking a `(win_w, win_h)` HUD capsule inside
+/// a `(screen_w, screen_h)` primary display with `margin` pixels of padding.
+/// `dock_code`: `0 = TopLeft`, `1 = TopCenter`, `2 = TopRight`, `3 = BottomCenter`.
+pub fn compute_dock_origin(
+    dock_code: u8,
+    screen_w: i32,
+    screen_h: i32,
+    win_w: i32,
+    win_h: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let sw = screen_w.max(1);
+    let sh = screen_h.max(1);
+    let ww = win_w.clamp(1, sw);
+    let wh = win_h.clamp(1, sh);
+    let m = margin.clamp(0, (sw / 4).min(sh / 4));
+    match dock_code {
+        0 => (m, m),
+        2 => ((sw - ww - m).max(0), m),
+        3 => (((sw - ww) / 2).max(0), (sh - wh - m).max(0)),
+        _ => (((sw - ww) / 2).max(0), m),
+    }
+}
+
 /// Clamps a desktop-space ink rectangle `(x, y, w, h)` into virtual-screen local coordinates
 /// `(left, top, right, bottom)` for safe GDI rendering. Returns `None` if completely outside.
 #[allow(clippy::too_many_arguments)]
@@ -160,6 +184,19 @@ mod win32_impl {
         h_balloon_icon: Hicon,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DockRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    const _: () = assert!(size_of::<DockRect>() == 16);
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SWP_NOSIZE_NOZORDER_NOACTIVATE: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<NotifyIconDataW>() == 976);
 
@@ -184,6 +221,7 @@ mod win32_impl {
             u_flags: u32,
         ) -> i32;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut DockRect) -> i32;
         fn SetWindowDisplayAffinity(hwnd: Hwnd, dw_affinity: u32) -> i32;
         fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
         fn CreateWindowExW(
@@ -346,6 +384,38 @@ mod win32_impl {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
+            }
+            Ok(())
+        }
+
+        fn set_dock_position(&self, dock_code: u8) -> Result<(), PlatformError> {
+            let Some(hwnd) = self.current_hwnd() else {
+                return Ok(());
+            };
+            let mut rect = DockRect {
+                left: 0,
+                top: 0,
+                right: 580,
+                bottom: 72,
+            };
+            // SAFETY: `rect` is a valid stack-allocated RECT; `GetSystemMetrics` takes plain integer constants.
+            let (rect_ok, sw, sh) = unsafe {
+                let ok = GetWindowRect(hwnd, &mut rect) != 0;
+                (
+                    ok,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                )
+            };
+            if !rect_ok || sw <= 0 || sh <= 0 {
+                return Ok(());
+            }
+            let win_w = rect.right.saturating_sub(rect.left).max(200);
+            let win_h = rect.bottom.saturating_sub(rect.top).max(48);
+            let (x, y) = super::compute_dock_origin(dock_code, sw, sh, win_w, win_h, 16);
+            // SAFETY: Moves the bound overlay HWND without resizing, changing Z-order, or activating.
+            unsafe {
+                let _ = SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE_NOZORDER_NOACTIVATE);
             }
             Ok(())
         }
@@ -1142,5 +1212,20 @@ mod tests {
             Some((1820, 50, 2020, 150))
         );
         assert_eq!(clamp_ink_rect(5000, 5000, 50, 50, 0, 0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn v021_compute_dock_origin_maps_all_four_edges_and_clamps_bounds() {
+        // 1920x1080 screen, 400x120 overlay, 18px margin
+        // 0 = TopLeft, 1 = TopCenter, 2 = TopRight, 3 = BottomCenter
+        assert_eq!(compute_dock_origin(0, 1920, 1080, 400, 120, 18), (18, 18));
+        assert_eq!(compute_dock_origin(1, 1920, 1080, 400, 120, 18), (760, 18));
+        assert_eq!(compute_dock_origin(2, 1920, 1080, 400, 120, 18), (1502, 18));
+        assert_eq!(compute_dock_origin(3, 1920, 1080, 400, 120, 18), (760, 942));
+        // Unknown code falls back to TopCenter
+        assert_eq!(compute_dock_origin(99, 1920, 1080, 400, 120, 18), (760, 18));
+        // Tiny screen clamps cleanly without underflow
+        let (x, y) = compute_dock_origin(2, 200, 100, 400, 120, 18);
+        assert!(x >= 0 && y >= 0);
     }
 }

@@ -736,6 +736,8 @@ impl PlatformDriver for NativePlatformDriver {
         let (live_id, live_window_id) = os_backend::active_window_info()?;
         self.privacy.check_window_allowed(&live_id)?;
         let live_ctx = self.target_context_from_info(live_id, live_window_id);
+        self.privacy
+            .check_browser_domain_allowed(&live_ctx.process_path, live_ctx.url_domain.as_deref())?;
         if live_ctx.pid != approved.target_pid()
             || live_ctx.window_id != approved.window_id()
             || live_ctx.ui_state_hash != approved.ui_state_hash()
@@ -805,6 +807,10 @@ impl PlatformDriver for NativePlatformDriver {
 
     fn poll_global_hotkey(&self) -> Option<GlobalHotkeyEvent> {
         NativePlatformDriver::poll_global_hotkey(self)
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        os_backend::cursor_position()
     }
 
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {
@@ -892,6 +898,13 @@ mod os_backend {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MouseInput {
         dx: i32,
         dy: i32,
@@ -946,6 +959,7 @@ mod os_backend {
         bmi_colors: [u32; 1],
     }
 
+    const _: () = assert!(size_of::<Point>() == 8);
     const _: () = assert!(size_of::<BitmapInfoHeader>() == 40);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<MouseInput>() == 32);
@@ -962,6 +976,7 @@ mod os_backend {
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
@@ -1701,6 +1716,23 @@ mod os_backend {
         send_inputs(&inputs)
     }
 
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        ensure_dpi_awareness();
+        let mut pt = Point { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid stack-allocated Win32 POINT struct.
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok == 0 {
+            return None;
+        }
+        // Convert virtual-desktop screen coordinates into screenshot-buffer coordinates
+        // matching `capture_screenshot` (origin = SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN).
+        // SAFETY: `GetSystemMetrics` takes plain integer index constants with no pointer args.
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        // SAFETY: `GetSystemMetrics` takes plain integer index constants with no pointer args.
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        Some((pt.x.saturating_sub(vx), pt.y.saturating_sub(vy)))
+    }
+
     pub fn release_all_modifiers_and_buttons(tag: u64) -> Result<(), PlatformError> {
         let modifiers = [
             Win32KeySpec {
@@ -1887,6 +1919,10 @@ mod os_backend {
         type_text(key, _tag)
     }
 
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        None
+    }
+
     pub fn release_all_modifiers_and_buttons(_tag: u64) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -2032,6 +2068,10 @@ mod os_backend {
             return Err(PlatformError::Io("xdotool key returned non-zero".into()));
         }
         Ok(())
+    }
+
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        None
     }
 
     pub fn release_all_modifiers_and_buttons(_tag: u64) -> Result<(), PlatformError> {

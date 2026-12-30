@@ -2,18 +2,66 @@
 
 use std::fmt;
 
-use pony_vesper_core::is_zdr_verified_endpoint;
+use pony_vesper_core::{is_loopback_endpoint, is_zdr_allowed_endpoint};
 
 pub const MIN_DAILY_BUDGET_MICROS: u64 = 10_000; // $0.01
 pub const MAX_DAILY_BUDGET_MICROS: u64 = 100_000_000; // $100.00
 pub const MIN_SLEEP_TIMEOUT_SECS: u64 = 1;
 pub const MAX_SLEEP_TIMEOUT_SECS: u64 = 3_600;
+pub const MIN_VAD_END_GRACE_MS: u32 = 600;
+pub const MAX_VAD_END_GRACE_MS: u32 = 2_500;
+pub const DEFAULT_VAD_END_GRACE_MS: u32 = 1_200;
+
+/// Microphone activation mode for hands-free vs push-to-talk operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicMode {
+    #[default]
+    WakeWord,
+    HoldToTalk,
+    ToggleTap,
+}
+
+impl MicMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WakeWord => "wake_word",
+            Self::HoldToTalk => "hold_to_talk",
+            Self::ToggleTap => "toggle_tap",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wake_word" | "wakeword" => Some(Self::WakeWord),
+            "hold_to_talk" | "holdtotalk" | "ptt" => Some(Self::HoldToTalk),
+            "toggle_tap" | "toggletap" => Some(Self::ToggleTap),
+            _ => None,
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::WakeWord => Self::ToggleTap,
+            Self::ToggleTap => Self::HoldToTalk,
+            Self::HoldToTalk => Self::WakeWord,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WakeWord => "Wake Word",
+            Self::HoldToTalk => "Hold-to-Talk",
+            Self::ToggleTap => "Tap-to-Toggle",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsError {
     BudgetOutOfRange,
     InvalidWakeWord,
     InvalidSleepTimeout,
+    InvalidVadEndGrace,
     EmptyModel,
     UnsafeEndpointUrl,
     EndpointNotZdrVerified,
@@ -26,6 +74,12 @@ impl fmt::Display for SettingsError {
             Self::InvalidWakeWord => write!(f, "wake word must be 2..=32 ASCII/Unicode word chars"),
             Self::InvalidSleepTimeout => {
                 write!(f, "sleep timeout must be between 1 and 3600 seconds")
+            }
+            Self::InvalidVadEndGrace => {
+                write!(
+                    f,
+                    "VAD end grace must be between {MIN_VAD_END_GRACE_MS} and {MAX_VAD_END_GRACE_MS} ms"
+                )
             }
             Self::EmptyModel => write!(f, "model name must not be empty"),
             Self::UnsafeEndpointUrl => {
@@ -51,6 +105,8 @@ pub struct SettingsDraft {
     pub daily_budget_micros: u64,
     pub wake_word: String,
     pub sleep_timeout_secs: u64,
+    pub mic_mode: MicMode,
+    pub vad_end_grace_ms: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +117,8 @@ pub struct SettingsViewModel {
     pub daily_budget_micros: u64,
     pub wake_word: String,
     pub sleep_timeout_secs: u64,
+    pub mic_mode: MicMode,
+    pub vad_end_grace_ms: u32,
     /// Permanently masked preview (e.g. `"sk-or-***...***"`), NEVER the raw secret.
     pub api_key_masked: String,
 }
@@ -83,6 +141,8 @@ impl SettingsViewModel {
             daily_budget_micros: draft.daily_budget_micros,
             wake_word: draft.wake_word,
             sleep_timeout_secs: draft.sleep_timeout_secs,
+            mic_mode: draft.mic_mode,
+            vad_end_grace_ms: draft.vad_end_grace_ms,
             api_key_masked,
         })
     }
@@ -95,6 +155,8 @@ impl SettingsViewModel {
         self.daily_budget_micros = draft.daily_budget_micros;
         self.wake_word = draft.wake_word;
         self.sleep_timeout_secs = draft.sleep_timeout_secs;
+        self.mic_mode = draft.mic_mode;
+        self.vad_end_grace_ms = draft.vad_end_grace_ms;
         Ok(())
     }
 }
@@ -107,20 +169,7 @@ fn is_safe_endpoint_url(url: &str) -> bool {
         let authority = rest.split('/').next().unwrap_or("");
         return !authority.is_empty() && !authority.contains('@');
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return false;
-        }
-        let lower = authority.to_ascii_lowercase();
-        let host = if lower.starts_with("[::1]") {
-            "[::1]"
-        } else {
-            lower.split(':').next().unwrap_or("")
-        };
-        return matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    }
-    false
+    is_loopback_endpoint(url)
 }
 
 fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
@@ -137,13 +186,16 @@ fn validate_draft(draft: &SettingsDraft) -> Result<(), SettingsError> {
     if !(MIN_SLEEP_TIMEOUT_SECS..=MAX_SLEEP_TIMEOUT_SECS).contains(&draft.sleep_timeout_secs) {
         return Err(SettingsError::InvalidSleepTimeout);
     }
+    if !(MIN_VAD_END_GRACE_MS..=MAX_VAD_END_GRACE_MS).contains(&draft.vad_end_grace_ms) {
+        return Err(SettingsError::InvalidVadEndGrace);
+    }
     if draft.model.trim().is_empty() {
         return Err(SettingsError::EmptyModel);
     }
     if !is_safe_endpoint_url(draft.endpoint_url.trim()) {
         return Err(SettingsError::UnsafeEndpointUrl);
     }
-    if draft.zero_data_retention && !is_zdr_verified_endpoint(draft.endpoint_url.trim()) {
+    if draft.zero_data_retention && !is_zdr_allowed_endpoint(draft.endpoint_url.trim()) {
         return Err(SettingsError::EndpointNotZdrVerified);
     }
     Ok(())
@@ -172,11 +224,25 @@ mod tests {
             daily_budget_micros: 5_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         assert_eq!(
             SettingsViewModel::from_masked(bad, 42),
             Err(SettingsError::EndpointNotZdrVerified)
         );
+
+        let local_zdr = SettingsDraft {
+            endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5-vl:7b".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
+        };
+        assert!(SettingsViewModel::from_masked(local_zdr, 42).is_ok());
 
         let good = SettingsDraft {
             endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
@@ -185,6 +251,8 @@ mod tests {
             daily_budget_micros: 5_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         let vm = match SettingsViewModel::from_masked(good, 42) {
             Ok(v) => v,
@@ -475,6 +543,8 @@ mod tests {
             daily_budget_micros: 2_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 45,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         assert!(ui
             .handle_command(
@@ -496,6 +566,8 @@ mod tests {
             daily_budget_micros: 12_500_000,
             wake_word: "aurora".into(),
             sleep_timeout_secs: 60,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         let vm = ui
             .handle_command(
@@ -541,6 +613,8 @@ mod tests {
             daily_budget_micros: 5_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         assert!(ui
             .handle_command(
@@ -555,6 +629,47 @@ mod tests {
             engine.provider_config().map(|c| c.kind).ok(),
             Some(LlmProviderKind::Anthropic)
         );
+        // Switching provider kind without supplying a new key MUST clear the previous key
+        // so one provider's credential is never sent to another provider.
+        assert_eq!(
+            engine
+                .provider_config()
+                .map(|c| c.api_key.expose().to_string())
+                .ok(),
+            Some(String::new())
+        );
+
+        // Switching to a local loopback endpoint with ZDR enabled succeeds keyless.
+        let loopback = SettingsDraft {
+            endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5-vl:7b".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
+        };
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: loopback,
+                    new_api_key: None,
+                },
+                1_005,
+            )
+            .is_ok());
+        assert_eq!(
+            engine.provider_config().map(|c| c.kind).ok(),
+            Some(LlmProviderKind::CustomOpenAiCompatible)
+        );
+        assert_eq!(
+            engine
+                .provider_config()
+                .map(|c| c.api_key.expose().to_string())
+                .ok(),
+            Some(String::new())
+        );
     }
 
     #[test]
@@ -566,6 +681,8 @@ mod tests {
             daily_budget_micros: 5_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 30,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         };
         let mut zero_timeout = base.clone();
         zero_timeout.sleep_timeout_secs = 0;
@@ -805,6 +922,8 @@ mod tests {
             daily_budget_micros: sv.daily_budget_micros,
             wake_word: sv.wake_word,
             sleep_timeout_secs: sv.sleep_timeout_secs,
+            mic_mode: sv.mic_mode,
+            vad_end_grace_ms: sv.vad_end_grace_ms,
         };
         let vm_saved = ctrl
             .handle_command(
@@ -905,5 +1024,178 @@ mod tests {
             ctrl.take_pending_watch_tts().as_deref(),
             Some("Watch complete: build done")
         );
+    }
+
+    #[test]
+    fn v021_phase3_ptt_barge_in_steer_dock_budget_watch_and_shortcuts() {
+        use crate::DockPosition;
+        use pony_vesper_platform::GlobalHotkeyEvent;
+        use pony_vesper_voice::{TtsEngine, VoiceState};
+        use std::sync::atomic::Ordering;
+
+        let provider = ProviderConfig {
+            kind: LlmProviderKind::OpenRouter,
+            endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+            model: "anthropic/claude-sonnet-4".into(),
+            api_key: Redacted::new("sk-or-v1-phase3test1234567890".into()),
+            prompt_caching: true,
+            zero_data_retention: true,
+            max_tokens: 512,
+        };
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            proposed_action: None,
+            proposed_actions: vec![],
+            annotations: vec![],
+            done: true,
+            assistant_reply: "Done".into(),
+            actual_cost_micros: Some(100_000),
+        }));
+        let platform = Arc::new(MockPlatformDriver::new());
+        let engine = Arc::new(AgentEngine::new(
+            Arc::new(SafetyGate::new("phase3-session", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            platform.clone(),
+            Arc::new(
+                CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e}")),
+            ),
+            provider,
+            llm,
+        ));
+        let voice = VoiceController::new(VoiceConfig::default());
+        let tts = Arc::new(MockTts::default());
+        let overlay = Arc::new(MockOverlayWindow::new(true));
+        let tray = Arc::new(MockTrayAdapter::new(true));
+
+        let mut ui = UiController::new(engine.clone(), voice, tts.clone(), overlay.clone(), tray)
+            .unwrap_or_else(|e| panic!("ui: {e}"))
+            .with_mic_settings(MicMode::HoldToTalk, 1_400);
+
+        // 1) HoldToTalk: VoiceCapture wakes, ReleasePushToTalk returns to Sleeping.
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_001);
+        assert!(matches!(
+            ui.voice_state(),
+            VoiceState::ActiveListening { .. }
+        ));
+        let _ = ui
+            .handle_command(HudCommand::ReleasePushToTalk, 1_002)
+            .unwrap_or_else(|e| panic!("ptt release: {e}"));
+        assert_eq!(ui.voice_state(), VoiceState::Sleeping);
+
+        // 2) ToggleTap: VoiceCapture toggles ActiveListening <-> Sleeping.
+        let sv = ui.settings_view().clone();
+        let mut toggle_draft = SettingsDraft {
+            endpoint_url: sv.endpoint_url,
+            model: sv.model,
+            zero_data_retention: sv.zero_data_retention,
+            daily_budget_micros: sv.daily_budget_micros,
+            wake_word: sv.wake_word,
+            sleep_timeout_secs: sv.sleep_timeout_secs,
+            mic_mode: MicMode::ToggleTap,
+            vad_end_grace_ms: 900,
+        };
+        let _ = ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: toggle_draft.clone(),
+                    new_api_key: None,
+                },
+                1_003,
+            )
+            .unwrap_or_else(|e| panic!("apply toggle: {e}"));
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_004);
+        assert!(matches!(
+            ui.voice_state(),
+            VoiceState::ActiveListening { .. }
+        ));
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_005);
+        assert_eq!(ui.voice_state(), VoiceState::Sleeping);
+
+        // 3) Invalid vad_end_grace_ms rejected fail-closed.
+        toggle_draft.vad_end_grace_ms = 599;
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: toggle_draft.clone(),
+                    new_api_key: None,
+                },
+                1_006,
+            )
+            .is_err());
+        toggle_draft.vad_end_grace_ms = 2_501;
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: toggle_draft,
+                    new_api_key: None,
+                },
+                1_007,
+            )
+            .is_err());
+
+        // 4) Muted state is preserved on VoiceCapture hotkey in ToggleTap/HoldToTalk.
+        let _ = ui
+            .handle_command(HudCommand::ToggleMute, 1_007)
+            .unwrap_or_else(|e| panic!("mute: {e}"));
+        assert_eq!(ui.voice_state(), VoiceState::Muted);
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_007);
+        assert_eq!(ui.voice_state(), VoiceState::Muted);
+        let _ = ui
+            .handle_command(HudCommand::ToggleMute, 1_007)
+            .unwrap_or_else(|e| panic!("unmute: {e}"));
+
+        // 4b) Full-duplex barge-in ignores Sleeping ambient noise, silences TTS when ActiveListening without bumping run_epoch.
+        let epoch_before = ui.begin_run_epoch();
+        tts.speak("Reading long response")
+            .unwrap_or_else(|e| panic!("speak: {e}"));
+        assert!(!tts.stopped.load(Ordering::SeqCst));
+        ui.set_mic_rms_level(0.30);
+        assert!(!tts.stopped.load(Ordering::SeqCst));
+        platform.push_hotkey(GlobalHotkeyEvent::VoiceCapture);
+        let _ = ui.poll_platform_events(1_007);
+        tts.speak("Reading active response")
+            .unwrap_or_else(|e| panic!("speak2: {e}"));
+        ui.set_mic_rms_level(0.30);
+        assert!(tts.stopped.load(Ordering::SeqCst));
+        assert!(ui.is_run_epoch_current(epoch_before));
+
+        // 5) SteerGoal sets distinct "Steered: ..." status.
+        let vm_steer = ui
+            .handle_command(HudCommand::SteerGoal("use dark theme".into()), 1_008)
+            .unwrap_or_else(|e| panic!("steer: {e}"));
+        assert!(vm_steer.step_status.starts_with("Steered: "));
+
+        // 6) CycleDockPosition updates overlay dock code (TopCenter -> TopRight = 2).
+        let vm_dock = ui
+            .handle_command(HudCommand::CycleDockPosition, 1_009)
+            .unwrap_or_else(|e| panic!("dock: {e}"));
+        assert_eq!(vm_dock.dock_position, DockPosition::TopRight);
+        assert_eq!(overlay.dock_code.load(Ordering::SeqCst), 2);
+
+        // 7) WatchEye badge populated & budget cost_ratio_pct computed.
+        let vm_watch = ui
+            .handle_command(
+                HudCommand::SubmitText("notify me when title contains Build Passed".into()),
+                1_010,
+            )
+            .unwrap_or_else(|e| panic!("watch: {e}"));
+        assert!(vm_watch.is_watching);
+        let badge = vm_watch
+            .watch_badge
+            .unwrap_or_else(|| panic!("expected watch_badge"));
+        assert_eq!(badge.condition_label, "Title Match");
+        assert!(vm_watch.cost_ratio_pct <= 100);
+
+        // 8) ReloadShortcuts loads new shortcut markdown cleanly.
+        let vm_reload = ui
+            .handle_command(
+                HudCommand::ReloadShortcuts("- \"quick note\" => open notepad\n".into()),
+                1_011,
+            )
+            .unwrap_or_else(|e| panic!("reload shortcuts: {e}"));
+        assert!(vm_reload.step_status.contains("Reloaded 1 shortcut(s)"));
     }
 }

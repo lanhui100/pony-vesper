@@ -97,6 +97,11 @@ pub trait OverlayWindowExt: Send + Sync {
     fn set_exclude_from_capture(&self, enabled: bool) -> Result<bool, PlatformError>;
     fn hide_for_capture(&self) -> Result<(), PlatformError>;
     fn restore_after_capture(&self) -> Result<(), PlatformError>;
+    /// Repositions the floating HUD window to a docked corner/edge
+    /// (`0 = TopLeft`, `1 = TopCenter`, `2 = TopRight`, `3 = BottomCenter`).
+    fn set_dock_position(&self, _dock_code: u8) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 /// RAII guard guaranteeing `restore_after_capture()` is ALWAYS invoked on early return
@@ -243,6 +248,11 @@ pub trait PlatformDriver: Send + Sync {
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool;
     /// Polls any pending OS-level global hotkey event (`Alt+Space`, `Ctrl+Alt+B`, `Ctrl+Alt+M`, `Esc×2`).
     fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
+        None
+    }
+    /// Returns the current cursor position `(x, y)` in screenshot-buffer coordinates
+    /// (relative to the virtual desktop origin on multi-monitor setups), or `None` if unavailable.
+    fn cursor_position(&self) -> Option<(i32, i32)> {
         None
     }
 }

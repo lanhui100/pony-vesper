@@ -38,7 +38,7 @@ pub use win32_hooks::{
     HUMAN_MOUSE_OVERRIDE_DISTANCE_PX, SYNTHETIC_MOUSE_GRACE_MS,
 };
 pub use win32_overlay_tray::{
-    clamp_ink_rect, encode_utf16_fixed, ink_color_bgr, tray_tooltip_for_status,
+    clamp_ink_rect, compute_dock_origin, encode_utf16_fixed, ink_color_bgr, tray_tooltip_for_status,
 };
 #[cfg(all(feature = "os-native", target_os = "windows"))]
 pub use win32_overlay_tray::{Win32InkOverlay, Win32OverlayWindow, Win32TrayAdapter};

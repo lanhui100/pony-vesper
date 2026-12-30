@@ -4,6 +4,12 @@
 
 Rust + GPUI (`=0.3.0`) implementation of **Pony-Vesper**, a voice-first desktop AI assistant with compile-time safety capabilities, fail-closed privacy shielding, ZDR-enforced BYOK LLM routing, and a strictly headless MCP JSON-RPC 2.0 stdio server.
 
+## Highlights in v0.2.1
+
+- **P0 Security & Protocol Hardening**: Strict URL host/userinfo/port validation for `shortcuts.md` `open` targets; fail-closed domain re-check & paused-goal cleanup on OOB confirmation rejection/approval; lock-free `WatchEye` & non-blocking `SafetyGate` checks; hardened symlink/FIFO-safe config & `shortcuts.md` loading (`O_NOFOLLOW | O_NONBLOCK`, `FILE_FLAG_OPEN_REPARSE_POINT`, post-open regular-file/inode verification); and UTF-8-safe truncation & untrusted-delimiter escaping.
+- **Prompt Cache Fix, Keyless Local Loopback VLM & Smart Vision Loop**: Static `system_prompt` prefix for high KV cache hit rates (per-request nonce moved into user payload with `[UNTRUSTED_SCREEN_DELIMITER: ...]` framing); zero-key local loopback VLM support (`127.0.0.1` / `localhost` / `[::1]` for Ollama/LM Studio/vLLM with automatic key clearing on provider switch); cursor-centered `CloseUp` cropping for deictic queries; and `dHash` unchanged-frame skip + 2-step `[VERIFY]` hint + 3-step clean auto-pause.
+- **High-Frequency Voice, WatchEye & HUD Polish**: `MicMode` (`WakeWord` / `HoldToTalk` / `ToggleTap`) with mute preservation and configurable `vad_end_grace_ms` (`600–2500 ms`); full-duplex active barge-in (silences TTS without cancelling the active goal); 4 natural-language `WatchEye` presets (`TitleContains`, `TitleChanged`, `ScreenChanged`, `ScreenStabilized`) with live countdown badge; real Win32 `SetWindowPos` HUD edge docking; color-coded daily budget progress bar; and symlink-safe `shortcuts.md` mtime hot-reload.
+
 ## Highlights in v0.2.0
 
 - **Multimodal Vision & Multi-Step Agent Loop**: Pure-`std` adaptive PNG/Deflate/Base64 screenshot encoder (`1024px` routine / `1280px` detail / `CloseUp` crop with `crop_origin` desktop coordinate mapping), `dHash` screen-change detection, structured batch action & guide-annotation JSON planning, mid-task steering, pause/resume, and fail-closed browser-domain privacy blocking.

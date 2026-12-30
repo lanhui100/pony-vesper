@@ -2,7 +2,7 @@
 //! with per-process random synthetic_event_tag, RAII CaptureHideGuard, and full TOCTOU checks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use pony_vesper_safety::generate_random_bytes_32;
@@ -25,6 +25,7 @@ pub struct MockOverlayWindow {
     pub hidden_count: AtomicUsize,
     pub restore_count: AtomicUsize,
     pub currently_hidden: AtomicBool,
+    pub dock_code: AtomicU8,
 }
 
 impl MockOverlayWindow {
@@ -37,6 +38,7 @@ impl MockOverlayWindow {
             hidden_count: AtomicUsize::new(0),
             restore_count: AtomicUsize::new(0),
             currently_hidden: AtomicBool::new(false),
+            dock_code: AtomicU8::new(1),
         }
     }
 }
@@ -70,6 +72,11 @@ impl OverlayWindowExt for MockOverlayWindow {
     fn restore_after_capture(&self) -> Result<(), PlatformError> {
         self.currently_hidden.store(false, Ordering::SeqCst);
         self.restore_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_dock_position(&self, dock_code: u8) -> Result<(), PlatformError> {
+        self.dock_code.store(dock_code, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -163,6 +170,7 @@ pub struct MockPlatformDriver {
     generation: AtomicU64,
     release_calls: AtomicUsize,
     hotkeys: Mutex<VecDeque<crate::win32_hooks::GlobalHotkeyEvent>>,
+    cursor_pos: Mutex<Option<(i32, i32)>>,
 }
 
 impl Default for MockPlatformDriver {
@@ -231,6 +239,13 @@ impl MockPlatformDriver {
             generation: AtomicU64::new(1),
             release_calls: AtomicUsize::new(0),
             hotkeys: Mutex::new(VecDeque::new()),
+            cursor_pos: Mutex::new(None),
+        }
+    }
+
+    pub fn set_cursor_position(&self, pos: Option<(i32, i32)>) {
+        if let Ok(mut g) = self.cursor_pos.lock() {
+            *g = pos;
         }
     }
 
@@ -445,6 +460,10 @@ impl PlatformDriver for MockPlatformDriver {
 
     fn poll_global_hotkey(&self) -> Option<crate::win32_hooks::GlobalHotkeyEvent> {
         self.hotkeys.lock().ok().and_then(|mut q| q.pop_front())
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        self.cursor_pos.lock().ok().and_then(|g| *g)
     }
 
     fn handle_observed_input(&self, event: ObservedInputEvent) -> bool {

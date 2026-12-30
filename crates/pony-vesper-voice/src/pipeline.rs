@@ -117,6 +117,24 @@ impl VoiceController {
         }
     }
 
+    /// Immediately enters `ActiveListening` when not explicitly muted, used by Push-to-Talk
+    /// (`HoldToTalk`) and `ToggleTap` mic modes. Preserves `VoiceState::Muted` and returns `false`
+    /// if the user has explicitly muted the microphone.
+    pub fn force_wake(&mut self, now_utc_secs: u64) -> bool {
+        if self.state == VoiceState::Muted {
+            return false;
+        }
+        self.state = VoiceState::ActiveListening {
+            last_activity_secs: now_utc_secs,
+        };
+        true
+    }
+
+    /// Returns `true` when the voice controller is currently in `ActiveListening`.
+    pub fn is_active_listening(&self) -> bool {
+        matches!(self.state, VoiceState::ActiveListening { .. })
+    }
+
     /// Advances idle timeout; transitions `ActiveListening` -> `Sleeping` if expired.
     pub fn tick_idle(&mut self, now_utc_secs: u64) -> bool {
         if let VoiceState::ActiveListening { last_activity_secs } = self.state {

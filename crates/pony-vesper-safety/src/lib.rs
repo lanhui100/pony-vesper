@@ -5,7 +5,7 @@ pub(crate) mod gate;
 pub(crate) mod privacy;
 pub(crate) mod runtime;
 
-pub use crypto::{generate_random_bytes_32, hex_encode, hmac_sha256, sha256};
+pub use crypto::{ct_eq, generate_random_bytes_32, hex_encode, hmac_sha256, sha256};
 pub use gate::{
     Action, ApprovalChannel, ApprovedAction, ConfirmationToken, GateDecision, MouseButton,
     Reversibility, RiskLevel, SafetyError, SafetyGate, TargetContext, TriggerSource,

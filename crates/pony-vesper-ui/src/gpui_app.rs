@@ -17,7 +17,7 @@ use pony_vesper_safety::{Redacted, ShutdownToken};
 use crate::hud::{
     ChatRole, DockPosition, HudCommand, HudPanelMode, HudViewModel, OnboardingStep, UiController,
 };
-use crate::settings::{SettingsDraft, SettingsViewModel};
+use crate::settings::{MicMode, SettingsDraft, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS};
 
 const MAX_INPUT_CHARS: usize = 2_048;
 const UI_POLL_INTERVAL_MS: u64 = 100;
@@ -89,6 +89,8 @@ struct SettingsForm {
     daily_budget_usd: String,
     wake_word: String,
     sleep_timeout_secs: String,
+    mic_mode: MicMode,
+    vad_end_grace_ms: u32,
     /// Temporary user-entered API key draft wrapped in `Redacted`; never rendered in plain text.
     api_key_draft: Redacted<String>,
 }
@@ -104,6 +106,8 @@ impl SettingsForm {
             daily_budget_usd: format!("{dollars}.{cents:02}"),
             wake_word: vm.wake_word.clone(),
             sleep_timeout_secs: vm.sleep_timeout_secs.to_string(),
+            mic_mode: vm.mic_mode,
+            vad_end_grace_ms: vm.vad_end_grace_ms,
             api_key_draft: Redacted::new(String::new()),
         }
     }
@@ -122,6 +126,8 @@ impl SettingsForm {
             daily_budget_micros,
             wake_word: self.wake_word.trim().to_string(),
             sleep_timeout_secs,
+            mic_mode: self.mic_mode,
+            vad_end_grace_ms: self.vad_end_grace_ms,
         };
         let new_api_key = {
             let trimmed = self.api_key_draft.expose().trim();
@@ -210,9 +216,12 @@ impl PonyVesperHudView {
                     daily_budget_micros: 5_000_000,
                     wake_word: "vesper".into(),
                     sleep_timeout_secs: 30,
+                    mic_mode: MicMode::WakeWord,
+                    vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
                     api_key_masked: "(not configured)".into(),
                 },
                 cost_display: "$0.0000 / $5.0000".into(),
+                cost_ratio_pct: 0,
                 undo_depth: 0,
                 pending_confirmation: None,
                 step_status: String::new(),
@@ -227,6 +236,7 @@ impl PonyVesperHudView {
                 mic_rms_percent: 0,
                 heard_line_redacted: String::new(),
                 is_watching: false,
+                watch_badge: None,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 
@@ -276,10 +286,16 @@ impl PonyVesperHudView {
                         if let Some(watch_tts) = ctrl.take_pending_watch_tts() {
                             let tts = ctrl.tts_arc();
                             let eng = ctrl.engine_arc();
+                            let run_epoch = ctrl.run_epoch_arc();
+                            let captured_epoch =
+                                run_epoch.load(std::sync::atomic::Ordering::Acquire);
                             let _ = std::thread::Builder::new()
                                 .name("vesper-watch-tts".into())
                                 .spawn(move || {
-                                    if !eng.is_interrupted() {
+                                    if run_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                        == captured_epoch
+                                        && !eng.is_interrupted()
+                                    {
                                         let _ = tts.speak(&watch_tts);
                                     }
                                 });
@@ -776,7 +792,58 @@ impl PonyVesperHudView {
                                     .pt(px(2.0))
                                     .text_color(rgb(TEXT_MUTED))
                                     .child(format!("ASR: {}", self.snapshot.voice_status_redacted))
-                                    .child(format!("Budget: {}", self.snapshot.cost_display)),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(format!(
+                                                "Budget: {}",
+                                                self.snapshot.cost_display
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w(px(56.0))
+                                                    .h(px(6.0))
+                                                    .bg(rgb(BG_ELEVATED))
+                                                    .rounded(px(99.0))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.0))
+                                                            .w(px((f32::from(
+                                                                self.snapshot
+                                                                    .cost_ratio_pct
+                                                                    .min(100),
+                                                            ) * 0.56)
+                                                                .max(
+                                                                    if self.snapshot.cost_ratio_pct
+                                                                        > 0
+                                                                    {
+                                                                        2.0
+                                                                    } else {
+                                                                        0.0
+                                                                    },
+                                                                )))
+                                                            .bg(rgb(
+                                                                if self.snapshot.cost_ratio_pct
+                                                                    >= 95
+                                                                {
+                                                                    ACCENT_RED
+                                                                } else if self
+                                                                    .snapshot
+                                                                    .cost_ratio_pct
+                                                                    >= 80
+                                                                {
+                                                                    ACCENT_AMBER
+                                                                } else {
+                                                                    ACCENT_GREEN
+                                                                },
+                                                            ))
+                                                            .rounded(px(99.0)),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                     ),
             )
@@ -1650,6 +1717,14 @@ impl PonyVesperHudView {
         }
 
         if self.snapshot.is_watching {
+            let watch_text = match &self.snapshot.watch_badge {
+                Some(badge) => {
+                    let mins = badge.remaining_secs / 60;
+                    let secs = badge.remaining_secs % 60;
+                    format!("Eye: {} ({mins:02}:{secs:02}) ×", badge.condition_label)
+                }
+                None => "Watch ×".to_string(),
+            };
             actions = actions.child(
                 div()
                     .id("pill-cancel-watch")
@@ -1661,7 +1736,7 @@ impl PonyVesperHudView {
                     .rounded(px(99.0))
                     .text_color(rgb(0xe0f2fe))
                     .cursor_pointer()
-                    .child("Watch ×")
+                    .child(watch_text)
                     .on_click(cx.listener(|this, _ev, _win, cx| {
                         let _ = this.dispatch(HudCommand::CancelWatch, cx);
                     })),

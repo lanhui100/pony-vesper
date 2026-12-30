@@ -15,7 +15,7 @@ use pony_vesper_safety::{
 
 use crate::cost::{CostError, CostGuard, CostSnapshot};
 use crate::llm::{
-    build_multimodal_plan_request, is_zdr_verified_endpoint, strip_url_query_and_fragment,
+    build_multimodal_plan_request, is_zdr_allowed_endpoint, strip_url_query_and_fragment,
     GuideAnnotation, LlmError, LlmTransport, ProviderConfig, StepHistoryEntry,
 };
 use crate::router::{FastPathCommand, FastPathPreview, FastPathRouter, UndoError, UndoStack};
@@ -283,7 +283,7 @@ impl AgentEngine {
 
     /// Updates runtime LLM provider settings while re-enforcing ZDR endpoint validation.
     pub fn update_provider_config(&self, cfg: ProviderConfig) -> Result<(), CoreError> {
-        if cfg.zero_data_retention && !is_zdr_verified_endpoint(&cfg.endpoint_url) {
+        if cfg.zero_data_retention && !is_zdr_allowed_endpoint(&cfg.endpoint_url) {
             return Err(CoreError::Llm(LlmError::ZdrEndpointRejected {
                 endpoint: strip_url_query_and_fragment(&cfg.endpoint_url),
             }));
@@ -337,6 +337,8 @@ impl AgentEngine {
             }
         };
         if let Ok(mut inner) = self.inner.lock() {
+            inner.paused_goal = None;
+            inner.pause_reason = None;
             if let Ok(next) = transition(&inner.state, event) {
                 inner.state = next;
             }
@@ -473,6 +475,10 @@ impl AgentEngine {
     /// Returns `true` if a `WatchEye` monitor is currently active.
     pub fn is_watching(&self) -> bool {
         self.watch_eye.is_active()
+    }
+
+    pub fn watch_status(&self, now_utc_secs: u64) -> Option<crate::watch::WatchStatusSnapshot> {
+        self.watch_eye.status_snapshot(&self.privacy, now_utc_secs)
     }
 
     /// Polls `WatchEye` once (rate-limited + fail-closed on sensitive windows).
@@ -730,6 +736,7 @@ impl AgentEngine {
         F: FnMut(AgentProgressEvent),
     {
         let mut last_screen_changed = true;
+        let mut consecutive_no_change_steps: u8 = 0;
         let mut steps_executed = 0usize;
 
         for step_idx in 0..(max_steps as usize) {
@@ -761,31 +768,72 @@ impl AgentEngine {
                 window_title: self.privacy.redact_text(&ui_tree.context.window_title),
             });
 
-            // `$0` local WatchEye trigger ("watch this" / "tell me when this finishes").
-            if step_idx == 0 && crate::shortcuts::is_watch_command(&active_goal) {
-                self.watch_eye.start(
-                    self.privacy.redact_text(&active_goal),
-                    crate::watch::WatchCondition::ScreenStabilized {
-                        stable_polls_required: 3,
-                    },
-                    now_utc_secs,
-                    crate::watch::DEFAULT_WATCH_TTL_SECS,
-                );
-                let reply =
-                    "Watching this window locally ($0) — I'll notify you once activity stabilizes."
-                        .to_string();
-                {
-                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
-                    inner.last_reply = reply.clone();
-                    if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
-                        inner.state = next;
+            // `$0` local WatchEye trigger (all 4 presets: TitleContains, TitleChanged, ScreenChanged, ScreenStabilized).
+            if step_idx == 0 {
+                if let Some(intent) = crate::shortcuts::parse_watch_command(&active_goal) {
+                    let (condition, reply) = match intent {
+                        crate::shortcuts::ParsedWatchIntent::TitleContains(needle) => {
+                            let safe_needle = self.privacy.redact_text(&needle);
+                            (
+                                crate::watch::WatchCondition::TitleContains(needle),
+                                format!(
+                                    "Watching locally ($0) — I'll notify you when the window title contains '{safe_needle}'."
+                                ),
+                            )
+                        }
+                        crate::shortcuts::ParsedWatchIntent::TitleChanged => (
+                            crate::watch::WatchCondition::TitleChanged {
+                                baseline_title: ui_tree.context.window_title.clone(),
+                            },
+                            "Watching locally ($0) — I'll notify you as soon as the window title changes."
+                                .to_string(),
+                        ),
+                        crate::shortcuts::ParsedWatchIntent::ScreenChanged => {
+                            let buf = self
+                                .platform
+                                .capture_screenshot(&self.privacy, None)
+                                .map_err(CoreError::Platform)?;
+                            let baseline_dhash = crate::vision::compute_frame_dhash(&buf)
+                                .map_err(|_| {
+                                    CoreError::Platform(PlatformError::Io(
+                                        "failed to compute baseline screen hash".into(),
+                                    ))
+                                })?;
+                            (
+                                crate::watch::WatchCondition::ScreenChanged { baseline_dhash },
+                                "Watching locally ($0) — I'll notify you as soon as the screen changes."
+                                    .to_string(),
+                            )
+                        }
+                        crate::shortcuts::ParsedWatchIntent::ScreenStabilized {
+                            stable_polls_required,
+                        } => (
+                            crate::watch::WatchCondition::ScreenStabilized {
+                                stable_polls_required,
+                            },
+                            "Watching this window locally ($0) — I'll notify you once activity stabilizes."
+                                .to_string(),
+                        ),
+                    };
+                    self.watch_eye.start(
+                        self.privacy.redact_text(&active_goal),
+                        condition,
+                        now_utc_secs,
+                        crate::watch::DEFAULT_WATCH_TTL_SECS,
+                    );
+                    {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        inner.last_reply = reply.clone();
+                        if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
+                            inner.state = next;
+                        }
                     }
+                    on_progress(AgentProgressEvent::Completed {
+                        reply,
+                        steps_executed: 0,
+                    });
+                    return self.snapshot(now_utc_secs);
                 }
-                on_progress(AgentProgressEvent::Completed {
-                    reply,
-                    steps_executed: 0,
-                });
-                return self.snapshot(now_utc_secs);
             }
 
             // Capture redacted screenshot when available; fail-closed on PrivacyBlocked.
@@ -798,38 +846,99 @@ impl AgentEngine {
             } else {
                 ResolutionMode::Detail
             };
+            let cursor_pos = self.platform.cursor_position();
+            let remaining = max_steps.saturating_sub(step_idx as u8);
             let vision_frame = match self.platform.capture_screenshot(&self.privacy, None) {
                 Ok(buf) => {
-                    let encoded = if is_deictic {
-                        crate::vision::encode_closeup_for_llm(
-                            &buf,
-                            buf.width / 2,
-                            buf.height / 2,
-                            640,
-                            480,
-                        )
-                    } else {
-                        encode_screenshot_for_llm(&buf, res_mode, None)
-                    };
-                    match encoded {
-                        Ok(frame) => {
-                            let changed = screen_changed(
-                                last_dhash,
-                                frame.dhash,
-                                DEFAULT_SCREEN_CHANGE_THRESHOLD,
-                            );
-                            last_screen_changed = changed;
-                            last_dhash = Some(frame.dhash);
-                            on_progress(AgentProgressEvent::VisionCaptured {
+                    let pre_dhash = crate::vision::compute_frame_dhash(&buf).ok();
+                    let changed = pre_dhash
+                        .map(|dh| screen_changed(last_dhash, dh, DEFAULT_SCREEN_CHANGE_THRESHOLD))
+                        .unwrap_or(true);
+                    last_screen_changed = changed;
+                    if let Some(dh) = pre_dhash {
+                        last_dhash = Some(dh);
+                    }
+
+                    if step_idx > 0 && !changed && !is_deictic {
+                        consecutive_no_change_steps = consecutive_no_change_steps.saturating_add(1);
+                        on_progress(AgentProgressEvent::VisionCaptured {
+                            step: step_idx + 1,
+                            width: 0,
+                            height: 0,
+                            png_bytes: 0,
+                            screen_changed: false,
+                        });
+                        if consecutive_no_change_steps >= 3 {
+                            let pause_reason =
+                                "No screen change after 3 consecutive steps".to_string();
+                            {
+                                let mut inner =
+                                    self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                                if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
+                                    inner.state = next;
+                                    inner.last_reply = pause_reason.clone();
+                                    inner.paused_goal = Some(PausedGoal {
+                                        goal: active_goal,
+                                        source,
+                                        step_history,
+                                        remaining_steps: remaining.max(1),
+                                        last_dhash,
+                                        estimated_cost_per_step,
+                                        reason: pause_reason.clone(),
+                                    });
+                                }
+                            }
+                            on_progress(AgentProgressEvent::Paused {
+                                reason: pause_reason,
                                 step: step_idx + 1,
-                                width: frame.width,
-                                height: frame.height,
-                                png_bytes: frame.png_bytes,
-                                screen_changed: changed,
                             });
-                            Some(frame)
+                            return self.snapshot(now_utc_secs);
                         }
-                        Err(_) => None,
+                        if consecutive_no_change_steps == 2
+                            && step_history
+                                .last()
+                                .is_none_or(|e| e.action_summary != "VERIFY")
+                        {
+                            step_history.push(StepHistoryEntry {
+                                step_index: step_idx,
+                                action_summary: "VERIFY".to_string(),
+                                outcome: "Screen unchanged for 2 consecutive steps; verify target or ask user before retrying"
+                                    .to_string(),
+                                screen_changed: false,
+                            });
+                        }
+                        None
+                    } else {
+                        consecutive_no_change_steps = 0;
+                        let encoded = if is_deictic {
+                            let (cx, cy) = match cursor_pos {
+                                Some((x, y)) if buf.width > 0 && buf.height > 0 => {
+                                    let max_x = i32::try_from(buf.width.saturating_sub(1))
+                                        .unwrap_or(i32::MAX);
+                                    let max_y = i32::try_from(buf.height.saturating_sub(1))
+                                        .unwrap_or(i32::MAX);
+                                    (x.clamp(0, max_x) as u32, y.clamp(0, max_y) as u32)
+                                }
+                                _ => (buf.width / 2, buf.height / 2),
+                            };
+                            crate::vision::encode_closeup_for_llm(&buf, cx, cy, 640, 480)
+                        } else {
+                            encode_screenshot_for_llm(&buf, res_mode, cursor_pos)
+                        };
+                        match encoded {
+                            Ok(frame) => {
+                                last_dhash = Some(frame.dhash);
+                                on_progress(AgentProgressEvent::VisionCaptured {
+                                    step: step_idx + 1,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    png_bytes: frame.png_bytes,
+                                    screen_changed: changed,
+                                });
+                                Some(frame)
+                            }
+                            Err(_) => None,
+                        }
                     }
                 }
                 Err(PlatformError::PrivacyBlocked(pe)) => {
@@ -846,7 +955,6 @@ impl AgentEngine {
                     return Err(e);
                 }
             };
-            let remaining = max_steps.saturating_sub(step_idx as u8);
             let req = match build_multimodal_plan_request(
                 &active_cfg,
                 &active_goal,
@@ -1227,6 +1335,24 @@ impl AgentEngine {
         }
 
         let live_ctx = self.platform.active_target_context()?;
+        if let Err(e) = self
+            .privacy
+            .check_browser_domain_allowed(&live_ctx.process_path, live_ctx.url_domain.as_deref())
+        {
+            let _ = self.gate.revoke_all_pending();
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.pending_confirmation = None;
+                inner.paused_goal = None;
+                inner.pause_reason = None;
+                let ev = AgentEvent::ExecutionFailed {
+                    reason: self.privacy.redact_text(&e.to_string()),
+                };
+                if let Ok(next) = transition(&inner.state, ev) {
+                    inner.state = next;
+                }
+            }
+            return Err(CoreError::Platform(PlatformError::PrivacyBlocked(e)));
+        }
         let gen_id = self.platform.current_generation();
         let approved =
             match self
@@ -1243,6 +1369,8 @@ impl AgentEngine {
                     ) {
                         if let Ok(mut inner) = self.inner.lock() {
                             inner.pending_confirmation = None;
+                            inner.paused_goal = None;
+                            inner.pause_reason = None;
                             let ev = if matches!(e, SafetyError::TokenExpired) {
                                 AgentEvent::ConfirmationTimeout
                             } else {
@@ -1292,6 +1420,8 @@ impl AgentEngine {
         {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
             inner.pending_confirmation = None;
+            inner.paused_goal = None;
+            inner.pause_reason = None;
             if matches!(inner.state, AgentState::Confirming { .. }) {
                 inner.state = transition(&inner.state, AgentEvent::ConfirmationRejected)?;
             }

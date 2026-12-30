@@ -19,7 +19,9 @@ use pony_vesper_safety::{
 use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
 use crate::overlay::OverlayCanvasModel;
-use crate::settings::{SettingsDraft, SettingsError, SettingsViewModel};
+use crate::settings::{
+    MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
+};
 
 const DEFAULT_HUD_ESTIMATED_COST_MICROS: u64 = 50_000;
 pub const MAX_CHAT_HISTORY: usize = 100;
@@ -120,6 +122,15 @@ impl DockPosition {
             Self::BottomCenter => "Bottom-Center",
         }
     }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopCenter => 1,
+            Self::TopRight => 2,
+            Self::BottomCenter => 3,
+        }
+    }
 }
 
 /// Active presentation mode of the floating HUD.
@@ -169,6 +180,8 @@ pub struct HudViewModel {
     pub chat_history: Vec<ChatEntry>,
     pub settings: SettingsViewModel,
     pub cost_display: String,
+    /// Daily budget utilization percentage (`0..=100`) for color-coded HUD progress bar.
+    pub cost_ratio_pct: u8,
     pub undo_depth: usize,
     pub pending_confirmation: Option<ConfirmationCardModel>,
     pub step_status: String,
@@ -186,6 +199,8 @@ pub struct HudViewModel {
     pub heard_line_redacted: String,
     /// Whether a `$0` local `WatchEye` background monitor is active.
     pub is_watching: bool,
+    /// Rich redacted `WatchEye` badge details when a local monitor is active.
+    pub watch_badge: Option<pony_vesper_core::WatchStatusSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +220,8 @@ pub enum HudCommand {
     SteerGoal(String),
     ClearAnnotations,
     CancelWatch,
+    ReleasePushToTalk,
+    ReloadShortcuts(String),
     ToggleExpand,
     ToggleVisibility,
     CycleDockPosition,
@@ -305,6 +322,15 @@ impl UiController {
         self
     }
 
+    pub fn with_mic_settings(mut self, mic_mode: MicMode, vad_end_grace_ms: u32) -> Self {
+        self.settings.mic_mode = mic_mode;
+        self.settings.vad_end_grace_ms = vad_end_grace_ms.clamp(
+            crate::settings::MIN_VAD_END_GRACE_MS,
+            crate::settings::MAX_VAD_END_GRACE_MS,
+        );
+        self
+    }
+
     pub fn overlay_canvas(&self) -> &OverlayCanvasModel {
         &self.overlay_canvas
     }
@@ -326,12 +352,17 @@ impl UiController {
     }
 
     /// Updates the quantized live microphone RMS waveform level (`0.0..=1.0` -> `0..=100`).
+    /// Full-duplex barge-in: when user speech onset is detected while mic is unmuted, immediately
+    /// silences active TTS playback WITHOUT bumping `run_epoch` or interrupting the active goal.
     pub fn set_mic_rms_level(&mut self, level: f32) {
         let pct = if level.is_finite() {
             (level.clamp(0.0, 1.0) * 100.0).round() as u8
         } else {
             0
         };
+        if pct >= 18 && self.voice.is_active_listening() {
+            self.tts.stop();
+        }
         self.mic_rms_percent = pct;
     }
 
@@ -403,6 +434,10 @@ impl UiController {
         if let VoiceAction::PreviewOnly(preview) = act {
             let clean_full: String = preview.chars().filter(|c| !c.is_control()).collect();
             let redacted = self.redact_text(clean_full.trim());
+            if !redacted.is_empty() {
+                // Full-duplex barge-in: stop TTS immediately on live speech without cancelling goal.
+                self.tts.stop();
+            }
             self.heard_line_redacted = redacted.chars().take(72).collect();
             let _ = self.engine.handle_partial_transcript(&preview);
         }
@@ -704,9 +739,31 @@ impl UiController {
                 GlobalHotkeyEvent::ToggleHud => {
                     let _ = self.handle_command(HudCommand::ToggleVisibility, now_utc_secs);
                 }
-                GlobalHotkeyEvent::VoiceCapture => {
-                    let _ = self.handle_command(HudCommand::ToggleMute, now_utc_secs);
-                }
+                GlobalHotkeyEvent::VoiceCapture => match self.settings.mic_mode {
+                    MicMode::WakeWord => {
+                        let _ = self.handle_command(HudCommand::ToggleMute, now_utc_secs);
+                    }
+                    MicMode::ToggleTap => {
+                        if self.voice.state() == VoiceState::Muted {
+                            self.step_status = "Mic is muted (unmute first)".to_string();
+                        } else if self.voice.is_active_listening() {
+                            self.voice.force_sleep();
+                            self.heard_line_redacted.clear();
+                            self.step_status = "Mic idle (tap to talk)".to_string();
+                        } else if self.voice.force_wake(now_utc_secs) {
+                            self.tts.stop();
+                            self.step_status = "Listening (tap to stop)".to_string();
+                        }
+                    }
+                    MicMode::HoldToTalk => {
+                        if self.voice.force_wake(now_utc_secs) {
+                            self.tts.stop();
+                            self.step_status = "Push-to-talk active...".to_string();
+                        } else {
+                            self.step_status = "Mic is muted (unmute first)".to_string();
+                        }
+                    }
+                },
                 GlobalHotkeyEvent::EmergencyAbort => {
                     let _ = self.handle_command(HudCommand::GlobalInterrupt, now_utc_secs);
                 }
@@ -890,6 +947,17 @@ impl UiController {
             }
             HudCommand::CycleDockPosition => {
                 self.dock_position = self.dock_position.cycle_next();
+                if let Err(err) = self
+                    .overlay_window
+                    .set_dock_position(self.dock_position.as_u8())
+                {
+                    let safe = self.redact_text(&err.to_string());
+                    self.diagnostics.emit(
+                        DiagLevel::Warn,
+                        "pony-vesper-ui",
+                        &format!("overlay.set_dock_position failed: {safe}"),
+                    );
+                }
                 self.refresh(now_utc_secs)
             }
             HudCommand::PauseGoal => {
@@ -907,6 +975,17 @@ impl UiController {
             }
             HudCommand::SteerGoal(msg) => {
                 self.engine.steer_active_goal(&msg);
+                let safe_msg = self.redact_text(msg.trim());
+                let preview: String = safe_msg
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
+                self.step_status = if preview.is_empty() {
+                    "Steered".to_string()
+                } else {
+                    format!("Steered: {preview}")
+                };
                 self.push_chat(ChatRole::User, &msg);
                 self.refresh(now_utc_secs)
             }
@@ -920,6 +999,32 @@ impl UiController {
                 self.engine.cancel_watch();
                 self.pending_watch_tts = None;
                 self.step_status = "Watch cancelled".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ReleasePushToTalk => {
+                if self.settings.mic_mode == MicMode::HoldToTalk && self.voice.is_active_listening()
+                {
+                    self.voice.force_sleep();
+                    self.heard_line_redacted.clear();
+                    self.step_status = "Push-to-talk released".to_string();
+                }
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::ReloadShortcuts(markdown) => {
+                match self.engine.load_shortcuts_markdown(&markdown) {
+                    Ok(count) => {
+                        self.step_status = format!("Reloaded {count} shortcut(s)");
+                        self.push_chat(
+                            ChatRole::System,
+                            &format!("Hot-reloaded {count} voice shortcut(s)."),
+                        );
+                    }
+                    Err(err) => {
+                        let safe = self.redact_text(&err.to_string());
+                        self.step_status = format!("Shortcut reload failed: {safe}");
+                        self.report_error("pony-vesper-ui", &safe);
+                    }
+                }
                 self.refresh(now_utc_secs)
             }
             HudCommand::OpenOnboarding => {
@@ -965,23 +1070,36 @@ impl UiController {
             }
             HudCommand::ApplySettings { draft, new_api_key } => {
                 let mut current_cfg = self.engine.provider_config()?;
+                let next_kind = infer_provider_kind(&draft.endpoint_url);
+                let clear_key_on_switch = endpoint_origin_key(draft.endpoint_url.trim())
+                    != endpoint_origin_key(current_cfg.endpoint_url.trim());
                 let next_api_key = match new_api_key {
                     Some(candidate) => {
                         let trimmed = candidate.expose().trim().to_string();
                         if trimmed.is_empty() {
-                            current_cfg.api_key.clone()
+                            if clear_key_on_switch {
+                                Redacted::new(String::new())
+                            } else {
+                                current_cfg.api_key.clone()
+                            }
                         } else {
                             Redacted::new(trimmed)
                         }
                     }
-                    None => current_cfg.api_key.clone(),
+                    None => {
+                        if clear_key_on_switch {
+                            Redacted::new(String::new())
+                        } else {
+                            current_cfg.api_key.clone()
+                        }
+                    }
                 };
                 let key_len = next_api_key.expose().len();
                 let validated_vm = SettingsViewModel::from_masked(draft.clone(), key_len)?;
 
-                current_cfg.kind = infer_provider_kind(&draft.endpoint_url);
-                current_cfg.endpoint_url = draft.endpoint_url.clone();
-                current_cfg.model = draft.model.clone();
+                current_cfg.kind = next_kind;
+                current_cfg.endpoint_url = draft.endpoint_url.trim().to_string();
+                current_cfg.model = draft.model.trim().to_string();
                 current_cfg.zero_data_retention = draft.zero_data_retention;
                 current_cfg.api_key = next_api_key;
 
@@ -1007,10 +1125,11 @@ impl UiController {
         if let Ok(snap) = self.engine.snapshot(now_utc_secs) {
             self.sync_tray_and_overlay(&snap);
         } else if let Err(err) = self.overlay_window.set_click_through(!self.settings_open) {
+            let safe = self.redact_text(&err.to_string());
             self.diagnostics.emit(
                 DiagLevel::Warn,
                 "pony-vesper-ui",
-                &format!("fallback click_through restore failed: {err}"),
+                &format!("fallback click_through restore failed: {safe}"),
             );
         }
     }
@@ -1090,6 +1209,11 @@ impl UiController {
                 format_microdollars(snap.cost.spent_micros),
                 format_microdollars(snap.cost.daily_limit_micros)
             ),
+            cost_ratio_pct: {
+                let limit = u128::from(snap.cost.daily_limit_micros.max(1));
+                let spent = u128::from(snap.cost.spent_micros);
+                ((spent.saturating_mul(100)) / limit).min(100) as u8
+            },
             undo_depth: snap.undo_depth,
             pending_confirmation,
             step_status: self.step_status.clone(),
@@ -1107,7 +1231,8 @@ impl UiController {
             hud_visible: self.hud_visible,
             mic_rms_percent: self.mic_rms_percent,
             heard_line_redacted: self.heard_line_redacted.clone(),
-            is_watching: self.engine.is_watching(),
+            is_watching: self.engine.watch_status(now_utc_secs).is_some(),
+            watch_badge: self.engine.watch_status(now_utc_secs),
         }
     }
 }
@@ -1150,6 +1275,8 @@ fn build_initial_settings_view(engine: &AgentEngine, voice: &VoiceController) ->
                 daily_budget_micros,
                 wake_word: voice_cfg.wake_word.clone(),
                 sleep_timeout_secs: voice_cfg.sleep_timeout_secs,
+                mic_mode: MicMode::WakeWord,
+                vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
             };
             SettingsViewModel::from_masked(draft, key_len).unwrap_or_else(|_| SettingsViewModel {
                 endpoint_url: cfg.endpoint_url,
@@ -1158,6 +1285,8 @@ fn build_initial_settings_view(engine: &AgentEngine, voice: &VoiceController) ->
                 daily_budget_micros,
                 wake_word: voice_cfg.wake_word.clone(),
                 sleep_timeout_secs: voice_cfg.sleep_timeout_secs,
+                mic_mode: MicMode::WakeWord,
+                vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
                 api_key_masked: if key_len == 0 {
                     "(not configured)".into()
                 } else {
@@ -1172,6 +1301,8 @@ fn build_initial_settings_view(engine: &AgentEngine, voice: &VoiceController) ->
             daily_budget_micros,
             wake_word: voice_cfg.wake_word.clone(),
             sleep_timeout_secs: voice_cfg.sleep_timeout_secs,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
             api_key_masked: "(not configured)".into(),
         },
     }
@@ -1182,4 +1313,29 @@ pub fn format_microdollars(micros: u64) -> String {
     let dollars = micros / 1_000_000;
     let rem_ten_thousandths = (micros % 1_000_000) / 100;
     format!("${dollars}.{rem_ten_thousandths:04}")
+}
+
+fn endpoint_origin_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", "443", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", "80", r)
+    } else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let authority = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some((h, tail)) = after_open.split_once(']') {
+            let p = tail.strip_prefix(':').unwrap_or(default_port);
+            (format!("[{h}]"), p)
+        } else {
+            (authority.clone(), default_port)
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p)
+    } else {
+        (authority, default_port)
+    };
+    format!("{scheme}://{host}:{port}")
 }

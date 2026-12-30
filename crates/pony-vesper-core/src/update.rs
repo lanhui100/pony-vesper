@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use pony_vesper_safety::{hex_encode, sha256};
+use pony_vesper_safety::{ct_eq, hex_encode, sha256};
 
 use crate::json::{parse_json, JsonValue};
 
@@ -79,7 +79,7 @@ impl fmt::Display for UpdateError {
 impl std::error::Error for UpdateError {}
 
 /// Injected HTTP fetch surface; implementations must reject non-HTTPS URLs.
-pub trait UpdateHttp {
+pub trait UpdateHttp: Send + Sync {
     fn get_text(&self, url: &str) -> Result<String, UpdateError>;
 }
 
@@ -243,7 +243,7 @@ pub fn check_for_update(
 pub fn verify_artifact_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     let actual = hex_encode(&sha256(bytes));
     let expected = expected_hex.trim().to_ascii_lowercase();
-    is_sha256_hex(&expected) && actual == expected
+    is_sha256_hex(&expected) && ct_eq(actual.as_bytes(), expected.as_bytes())
 }
 
 /// Platform key of the running build; any target without a published asset maps to a
@@ -265,7 +265,7 @@ mod tests {
 
     struct MockHttp {
         responses: HashMap<String, Result<String, UpdateError>>,
-        calls: std::cell::RefCell<Vec<String>>,
+        calls: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockHttp {
@@ -282,14 +282,16 @@ mod tests {
             }
             Self {
                 responses,
-                calls: std::cell::RefCell::new(Vec::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
     impl UpdateHttp for MockHttp {
         fn get_text(&self, url: &str) -> Result<String, UpdateError> {
-            self.calls.borrow_mut().push(url.to_string());
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push(url.to_string());
+            }
             self.responses
                 .get(url)
                 .cloned()
@@ -362,7 +364,7 @@ mod tests {
             other => panic!("expected Available, got {other:?}"),
         }
         assert_eq!(
-            mirror_fail.calls.borrow().as_slice(),
+            mirror_fail.calls.lock().unwrap().as_slice(),
             &[
                 UPDATE_ENDPOINT_MIRROR.to_string(),
                 UPDATE_ENDPOINT_GITHUB.to_string()
@@ -386,7 +388,7 @@ mod tests {
             }
             other => panic!("expected Available, got {other:?}"),
         }
-        assert_eq!(mirror_ok.calls.borrow().len(), 1);
+        assert_eq!(mirror_ok.calls.lock().unwrap().len(), 1);
     }
 
     #[test]

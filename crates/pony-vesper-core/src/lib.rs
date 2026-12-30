@@ -25,10 +25,11 @@ pub use http_transport::{
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
 pub use llm::{
-    build_multimodal_plan_request, build_plan_request, is_zdr_verified_endpoint,
-    truncate_utf8_safe, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse,
-    LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig, StepHistoryEntry,
-    ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
+    allows_empty_api_key, build_multimodal_plan_request, build_plan_request, is_loopback_endpoint,
+    is_zdr_allowed_endpoint, is_zdr_verified_endpoint, truncate_utf8_safe, AnnotationKind,
+    GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse, LlmProviderKind, LlmTransport,
+    MockLlmTransport, ProviderConfig, StepHistoryEntry, ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN,
+    MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
 };
 pub use router::{
     FastPathCommand, FastPathPreview, FastPathRouter, UndoEntry, UndoError, UndoStack,
@@ -36,8 +37,8 @@ pub use router::{
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use shortcuts::{
-    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, VoiceShortcut,
-    MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
+    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, parse_watch_command,
+    ParsedWatchIntent, VoiceShortcut, MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
 };
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 pub use update::{
@@ -53,7 +54,7 @@ pub use vision::{
     MAX_ENCODED_PNG_BYTES, ROUTINE_MAX_EDGE,
 };
 pub use watch::{
-    WatchCondition, WatchEye, WatchPollOutcome, DEFAULT_WATCH_TTL_SECS,
+    WatchCondition, WatchEye, WatchPollOutcome, WatchStatusSnapshot, DEFAULT_WATCH_TTL_SECS,
     MIN_WATCH_POLL_INTERVAL_SECS,
 };
 
@@ -179,7 +180,10 @@ mod tests {
         let req = build_plan_request(&cfg, "summarize", Some(&tree)).expect("no panic");
         assert!(req
             .untrusted_ui_context
-            .starts_with("<UNTRUSTED_SCREEN_DATA_"));
+            .starts_with("[UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_"));
+        assert!(req
+            .untrusted_ui_context
+            .contains("\n<UNTRUSTED_SCREEN_DATA_"));
         assert!(!req
             .untrusted_ui_context
             .contains("</untrusted_screen_data>"));
@@ -533,6 +537,338 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn v021_prompt_cache_keeps_system_prompt_static_while_rotating_user_nonce() {
+        let driver = MockPlatformDriver::new();
+        let tree = driver
+            .read_ui_tree(&PrivacyShield::default())
+            .expect("tree");
+        let cfg = test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions");
+
+        let req1 = build_plan_request(&cfg, "check window", Some(&tree)).expect("req1");
+        let req2 = build_plan_request(&cfg, "check window", Some(&tree)).expect("req2");
+
+        // System prompt must stay byte-identical across turns so KV prefix cache hits.
+        assert_eq!(req1.system_prompt, req2.system_prompt);
+        // Per-turn random delimiter nonce still rotates inside user message.
+        assert_ne!(req1.untrusted_ui_context, req2.untrusted_ui_context);
+        assert!(req1
+            .untrusted_ui_context
+            .contains("[UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_"));
+        assert!(req2
+            .untrusted_ui_context
+            .contains("[UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_"));
+    }
+
+    #[test]
+    fn v021_loopback_vlm_allows_empty_api_key_and_zdr_while_rejecting_external_and_malformed() {
+        for good in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://localhost:8000/v1/chat/completions",
+            "http://[::1]:1234/v1/chat/completions",
+            "https://127.0.0.1:8443/v1/chat/completions",
+            "http://localhost/api/chat",
+        ] {
+            assert!(is_loopback_endpoint(good), "expected loopback: {good}");
+            assert!(
+                is_zdr_allowed_endpoint(good),
+                "expected ZDR allowed: {good}"
+            );
+        }
+
+        for bad in [
+            "",
+            "http://127.0.0.1:0/v1/chat",
+            "http://127.0.0.1:00080/v1/chat",
+            "http://127.0.0.1:+80/v1/chat",
+            "http://127.0.0.1:99999/v1/chat",
+            "http://localhost@evil.com/v1/chat",
+            "http://127.0.0.1/v1/../etc/passwd",
+            "http://[::1]evil/v1/chat",
+            "http://127.0.0.1:11434",
+            "http://192.168.1.10:11434/v1/chat",
+            "https://evil.example.com/v1/chat",
+        ] {
+            assert!(!is_loopback_endpoint(bad), "expected rejected: {bad}");
+        }
+
+        let local_cfg = ProviderConfig {
+            kind: LlmProviderKind::CustomOpenAiCompatible,
+            endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5-vl:7b".into(),
+            api_key: Redacted::new(String::new()),
+            prompt_caching: true,
+            zero_data_retention: true,
+            max_tokens: 512,
+        };
+        assert!(allows_empty_api_key(&local_cfg));
+        let req = build_plan_request(&local_cfg, "describe screen", None).expect("keyless local");
+        let wire = encode_wire_request(&local_cfg, &req).expect("wire local");
+        assert!(
+            !wire
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "empty loopback key must omit Authorization header"
+        );
+
+        // Non-loopback CustomOpenAiCompatible with empty key MUST fail.
+        let mut ext_cfg = local_cfg.clone();
+        ext_cfg.endpoint_url = "https://custom.example.com/v1/chat/completions".into();
+        ext_cfg.zero_data_retention = false;
+        assert!(!allows_empty_api_key(&ext_cfg));
+        assert!(matches!(
+            build_plan_request(&ext_cfg, "hi", None),
+            Err(LlmError::EmptyApiKey)
+        ));
+
+        // Mismatched provider.endpoint_url vs req.endpoint_url MUST fail closed.
+        let mut cloud_provider =
+            test_provider_cfg(true, "https://api.openai.com/v1/chat/completions");
+        cloud_provider.kind = LlmProviderKind::OpenAi;
+        assert!(matches!(
+            encode_wire_request(&cloud_provider, &req),
+            Err(LlmError::Transport(_))
+        ));
+
+        // Cloud provider kind on loopback with empty key MUST still fail.
+        let mut wrong_kind = local_cfg;
+        wrong_kind.kind = LlmProviderKind::OpenAi;
+        assert!(!allows_empty_api_key(&wrong_kind));
+        assert!(matches!(
+            build_plan_request(&wrong_kind, "hi", None),
+            Err(LlmError::EmptyApiKey)
+        ));
+    }
+
+    #[test]
+    fn v021_cursor_centered_closeup_and_dhash_skip_and_no_change_autopause() {
+        use std::sync::Mutex;
+
+        struct RecordingTransport {
+            requests: Mutex<Vec<LlmPlanRequest>>,
+            reply_action: Action,
+        }
+        impl LlmTransport for RecordingTransport {
+            fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                self.requests.lock().expect("lock").push(req.clone());
+                Ok(LlmPlanResponse {
+                    assistant_reply: "Scrolling".into(),
+                    proposed_action: Some(self.reply_action.clone()),
+                    proposed_actions: vec![self.reply_action.clone()],
+                    annotations: vec![],
+                    done: false,
+                    actual_cost_micros: Some(50),
+                })
+            }
+        }
+
+        // 1) Cursor-centered CloseUp for deictic query
+        let driver = Arc::new(MockPlatformDriver::new());
+        let w = 1600u32;
+        let h = 900u32;
+        driver.set_raw_screenshot(pony_vesper_safety::ScreenshotBuffer {
+            width: w,
+            height: h,
+            rgba: vec![120u8; (w * h * 4) as usize],
+            sensitive_regions: vec![],
+        });
+        driver.set_cursor_position(Some((120, 90)));
+
+        let transport = Arc::new(RecordingTransport {
+            requests: Mutex::new(Vec::new()),
+            reply_action: Action::Scroll {
+                delta_x: 0,
+                delta_y: -2,
+            },
+        });
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("sess-p2", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver.clone(),
+            Arc::new(CostGuard::new(50_000, 1000, None).expect("cost")),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport.clone(),
+        );
+
+        let _ = engine
+            .run_multistep_goal(
+                "what is this?",
+                TriggerSource::VoiceFinal,
+                1000,
+                1,
+                100,
+                |_| {},
+            )
+            .expect("deictic closeup");
+        {
+            let reqs = transport.requests.lock().expect("lock");
+            assert_eq!(reqs.len(), 1);
+            let frame = reqs[0].vision_frame.as_ref().expect("closeup frame");
+            assert_eq!(frame.width, 640);
+            assert_eq!(frame.height, 480);
+            assert_eq!(frame.crop_origin, (0, 0));
+            assert_eq!(frame.cursor_pos, Some((120, 90)));
+        }
+
+        // 2) Unchanged screen across 4 steps: step 1 sends frame, step 2 skips frame,
+        //    step 3 injects [VERIFY], step 4 (3rd consecutive no-change) auto-pauses before LLM.
+        transport.requests.lock().expect("lock").clear();
+        let mut paused_events = Vec::new();
+        let snap = engine
+            .run_multistep_goal(
+                "scroll down repeatedly",
+                TriggerSource::VoiceFinal,
+                1010,
+                5,
+                100,
+                |ev| {
+                    if let AgentProgressEvent::Paused { reason, step } = ev {
+                        paused_events.push((step, reason));
+                    }
+                },
+            )
+            .expect("auto-pause snapshot");
+
+        assert_eq!(snap.state, AgentState::Paused);
+        assert!(engine.has_paused_goal());
+        assert_eq!(paused_events.len(), 1);
+        assert_eq!(paused_events[0].0, 4);
+        assert!(paused_events[0]
+            .1
+            .contains("No screen change after 3 consecutive steps"));
+
+        let reqs = transport.requests.lock().expect("lock");
+        assert_eq!(reqs.len(), 3, "step 4 must auto-pause before calling LLM");
+        assert!(reqs[0].vision_frame.is_some(), "step 1 sends full frame");
+        assert!(
+            reqs[1].vision_frame.is_none(),
+            "step 2 skips unchanged frame"
+        );
+        assert!(reqs[1].untrusted_ui_context.contains("[SCREEN_UNCHANGED"));
+        assert!(
+            reqs[2].vision_frame.is_none(),
+            "step 3 skips unchanged frame"
+        );
+        assert!(
+            reqs[2]
+                .untrusted_ui_context
+                .contains("VERIFY -> Screen unchanged"),
+            "step 3 must inject [VERIFY] hint after 2 consecutive unchanged steps"
+        );
+    }
+
+    #[test]
+    fn v021_reject_pending_confirmation_clears_paused_goal_and_approve_rechecks_domain() {
+        let driver = Arc::new(MockPlatformDriver::new());
+        driver.set_window_identity(WindowIdentity {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            bundle_id: None,
+            window_class: "Chrome".into(),
+            window_title: "Docs".into(),
+        });
+        driver.set_target_context(pony_vesper_safety::TargetContext {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            window_id: 7,
+            window_title: "Docs".into(),
+            url_domain: Some("docs.rs".into()),
+            element_role: Some("button".into()),
+            element_label: Some("Pay now".into()),
+            is_password_field: false,
+            ui_state_hash: "docs-hash".into(),
+        });
+
+        let transport = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            proposed_action: Some(Action::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Left,
+            }),
+            proposed_actions: vec![Action::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Left,
+            }],
+            annotations: Vec::new(),
+            done: false,
+            assistant_reply: "Click pay".into(),
+            actual_cost_micros: Some(1_000),
+        }));
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-v021", true, 60)),
+            Arc::new(PrivacyShield::default()),
+            driver.clone(),
+            Arc::new(CostGuard::new(100_000, 1_000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport,
+        );
+
+        let snap = engine
+            .run_multistep_goal(
+                "complete checkout",
+                TriggerSource::TextUi,
+                1000,
+                4,
+                2_000,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("run_multistep_goal: {e}"));
+        assert!(snap.pending_confirmation.is_some());
+        assert!(engine.has_paused_goal());
+
+        // Rejecting must clear BOTH pending_confirmation AND paused_goal so no stale Resume remains.
+        let rejected = engine
+            .reject_pending_confirmation(1005)
+            .unwrap_or_else(|e| panic!("reject: {e}"));
+        assert!(rejected.pending_confirmation.is_none());
+        assert!(!engine.has_paused_goal());
+
+        // Start again and verify approve_pending_confirmation re-checks sensitive browser domain.
+        let snap2 = engine
+            .run_multistep_goal(
+                "complete checkout again",
+                TriggerSource::TextUi,
+                1010,
+                4,
+                2_000,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("run_multistep_goal 2: {e}"));
+        let token_id = snap2
+            .pending_confirmation
+            .as_ref()
+            .map(|c| c.token_id.clone())
+            .unwrap_or_else(|| panic!("expected token"));
+
+        driver.set_target_context(pony_vesper_safety::TargetContext {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            window_id: 7,
+            window_title: "Bank".into(),
+            url_domain: Some("chase.com".into()),
+            element_role: Some("button".into()),
+            element_label: Some("Pay now".into()),
+            is_password_field: false,
+            ui_state_hash: "docs-hash".into(),
+        });
+        let err =
+            engine.approve_pending_confirmation(&token_id, ApprovalChannel::OutOfBandUiClick, 1012);
+        assert!(
+            err.is_err(),
+            "sensitive browser domain must fail closed on approval"
+        );
+        assert!(
+            !engine.has_paused_goal(),
+            "domain block during approval must clear paused_goal"
+        );
+        let after_block = engine
+            .snapshot(1013)
+            .unwrap_or_else(|e| panic!("snap: {e}"));
+        assert!(after_block.pending_confirmation.is_none());
     }
 
     #[test]
