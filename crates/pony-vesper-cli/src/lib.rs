@@ -36,7 +36,7 @@ use pony_vesper_safety::{
     DiagLevel, DiagnosticsSink, NoopDiagnosticsSink, PrivacyShield, Redacted, SafetyGate,
     ShutdownToken,
 };
-use pony_vesper_ui::{HudViewModel, UiController, UiError};
+use pony_vesper_ui::{HudViewModel, MicMode, UiController, UiError, DEFAULT_VAD_END_GRACE_MS};
 #[cfg(not(feature = "os-native"))]
 use pony_vesper_voice::MockTts;
 #[cfg(feature = "os-native")]
@@ -66,6 +66,10 @@ pub struct AppConfig {
     pub tinyasr_models_dir: Option<PathBuf>,
     /// Optional preferred TinyASR language hint (e.g. `zh`, `en`, `ja`, `ko`, `yue`).
     pub tinyasr_language: Option<String>,
+    /// Microphone activation mode (wake word, hold-to-talk, or toggle-tap).
+    pub mic_mode: MicMode,
+    /// Trailing silence grace window (ms) before finalizing voice capture.
+    pub vad_end_grace_ms: u32,
 }
 
 impl fmt::Debug for AppConfig {
@@ -82,6 +86,8 @@ impl fmt::Debug for AppConfig {
             .field("tinyasr", &self.tinyasr)
             .field("tinyasr_models_dir", &self.tinyasr_models_dir)
             .field("tinyasr_language", &self.tinyasr_language)
+            .field("mic_mode", &self.mic_mode)
+            .field("vad_end_grace_ms", &self.vad_end_grace_ms)
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +116,8 @@ impl Default for AppConfig {
             tinyasr: None,
             tinyasr_models_dir: None,
             tinyasr_language: None,
+            mic_mode: MicMode::WakeWord,
+            vad_end_grace_ms: DEFAULT_VAD_END_GRACE_MS,
         }
     }
 }
@@ -272,6 +280,8 @@ pub fn run_mcp<R: BufRead, W: Write>(
         tinyasr: None,
         tinyasr_models_dir: None,
         tinyasr_language: None,
+        mic_mode: config.mic_mode,
+        vad_end_grace_ms: config.vad_end_grace_ms,
     };
 
     let engine = build_engine(&mcp_cfg, now_secs())?;
@@ -448,7 +458,8 @@ pub fn build_hud_controller(config: &AppConfig, now_secs: u64) -> Result<UiContr
 
     let mut controller = UiController::new(engine, voice, tts, overlay, tray)?
         .with_ink_overlay(ink_overlay)
-        .with_diagnostics(config.diagnostics.clone());
+        .with_diagnostics(config.diagnostics.clone())
+        .with_mic_settings(config.mic_mode, config.vad_end_grace_ms);
     if let Some(save_path) = config.config_path.clone() {
         let diag = config.diagnostics.clone();
         controller = controller.with_settings_callback(Arc::new(move |draft| {
@@ -919,6 +930,8 @@ mod tests {
             daily_budget_micros: 9_000_000,
             wake_word: "vesper".into(),
             sleep_timeout_secs: 60,
+            mic_mode: MicMode::ToggleTap,
+            vad_end_grace_ms: 1_200,
         };
         let _ = ui
             .handle_command(

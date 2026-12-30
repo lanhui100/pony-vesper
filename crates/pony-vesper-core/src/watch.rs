@@ -30,6 +30,14 @@ pub enum WatchCondition {
     ScreenChanged { baseline_dhash: u64 },
 }
 
+/// Redacted live status snapshot of an active `WatchEye` monitor for the HUD badge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchStatusSnapshot {
+    pub label_redacted: String,
+    pub condition_label: &'static str,
+    pub remaining_secs: u64,
+}
+
 /// Result of a single `WatchEye::poll_once` check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchPollOutcome {
@@ -104,6 +112,31 @@ impl WatchEye {
             .lock()
             .map(|g| g.as_ref().is_some_and(|w| w.epoch == cur_epoch))
             .unwrap_or(false)
+    }
+
+    /// Returns a redacted live status snapshot for HUD rendering, or `None` if idle/expired.
+    pub fn status_snapshot(
+        &self,
+        privacy: &PrivacyShield,
+        now_utc_secs: u64,
+    ) -> Option<WatchStatusSnapshot> {
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        let guard = self.active.lock().ok()?;
+        let watch = guard.as_ref()?;
+        if watch.epoch != cur_epoch || now_utc_secs >= watch.expires_at_secs {
+            return None;
+        }
+        let condition_label = match watch.condition {
+            WatchCondition::TitleContains(_) => "Title Match",
+            WatchCondition::TitleChanged { .. } => "Title Change",
+            WatchCondition::ScreenChanged { .. } => "Screen Change",
+            WatchCondition::ScreenStabilized { .. } => "Stabilize",
+        };
+        Some(WatchStatusSnapshot {
+            label_redacted: privacy.redact_text(&watch.label),
+            condition_label,
+            remaining_secs: watch.expires_at_secs.saturating_sub(now_utc_secs),
+        })
     }
 
     /// Polls the active watch once, enforcing rate-limiting, TTL, and fail-closed `PrivacyShield`.
@@ -381,5 +414,28 @@ mod tests {
             eye.poll_once(&platform, &privacy, 3_005),
             WatchPollOutcome::Idle
         );
+    }
+
+    #[test]
+    fn v021_watch_status_snapshot_redacts_label_and_tracks_remaining_ttl() {
+        let eye = WatchEye::new();
+        let shield = PrivacyShield::default();
+        assert!(eye.status_snapshot(&shield, 100).is_none());
+
+        eye.start(
+            "watch token sk-proj-1234567890abcdef",
+            WatchCondition::TitleContains("Done".into()),
+            100,
+            120,
+        );
+        let snap = eye
+            .status_snapshot(&shield, 145)
+            .unwrap_or_else(|| panic!("expected active watch snapshot"));
+        assert!(!snap.label_redacted.contains("sk-proj-1234567890abcdef"));
+        assert_eq!(snap.condition_label, "Title Match");
+        assert_eq!(snap.remaining_secs, 75);
+
+        eye.cancel();
+        assert!(eye.status_snapshot(&shield, 150).is_none());
     }
 }

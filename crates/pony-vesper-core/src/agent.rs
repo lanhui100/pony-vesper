@@ -477,6 +477,10 @@ impl AgentEngine {
         self.watch_eye.is_active()
     }
 
+    pub fn watch_status(&self, now_utc_secs: u64) -> Option<crate::watch::WatchStatusSnapshot> {
+        self.watch_eye.status_snapshot(&self.privacy, now_utc_secs)
+    }
+
     /// Polls `WatchEye` once (rate-limited + fail-closed on sensitive windows).
     pub fn poll_watch(&self, now_utc_secs: u64) -> crate::watch::WatchPollOutcome {
         self.watch_eye
@@ -764,31 +768,74 @@ impl AgentEngine {
                 window_title: self.privacy.redact_text(&ui_tree.context.window_title),
             });
 
-            // `$0` local WatchEye trigger ("watch this" / "tell me when this finishes").
-            if step_idx == 0 && crate::shortcuts::is_watch_command(&active_goal) {
-                self.watch_eye.start(
-                    self.privacy.redact_text(&active_goal),
-                    crate::watch::WatchCondition::ScreenStabilized {
-                        stable_polls_required: 3,
-                    },
-                    now_utc_secs,
-                    crate::watch::DEFAULT_WATCH_TTL_SECS,
-                );
-                let reply =
-                    "Watching this window locally ($0) — I'll notify you once activity stabilizes."
-                        .to_string();
-                {
-                    let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
-                    inner.last_reply = reply.clone();
-                    if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
-                        inner.state = next;
+            // `$0` local WatchEye trigger (all 4 presets: TitleContains, TitleChanged, ScreenChanged, ScreenStabilized).
+            if step_idx == 0 {
+                if let Some(intent) = crate::shortcuts::parse_watch_command(&active_goal) {
+                    let (condition, reply) = match intent {
+                        crate::shortcuts::ParsedWatchIntent::TitleContains(needle) => {
+                            let safe_needle = self.privacy.redact_text(&needle);
+                            (
+                                crate::watch::WatchCondition::TitleContains(needle),
+                                format!(
+                                    "Watching locally ($0) — I'll notify you when the window title contains '{safe_needle}'."
+                                ),
+                            )
+                        }
+                        crate::shortcuts::ParsedWatchIntent::TitleChanged => (
+                            crate::watch::WatchCondition::TitleChanged {
+                                baseline_title: ui_tree.context.window_title.clone(),
+                            },
+                            "Watching locally ($0) — I'll notify you as soon as the window title changes."
+                                .to_string(),
+                        ),
+                        crate::shortcuts::ParsedWatchIntent::ScreenChanged => {
+                            let baseline_dhash = match self
+                                .platform
+                                .capture_screenshot(&self.privacy, None)
+                            {
+                                Ok(buf) => crate::vision::compute_frame_dhash(&buf).unwrap_or(0),
+                                Err(PlatformError::PrivacyBlocked(pe)) => {
+                                    return Err(CoreError::Platform(PlatformError::PrivacyBlocked(
+                                        pe,
+                                    )));
+                                }
+                                Err(_) => 0,
+                            };
+                            (
+                                crate::watch::WatchCondition::ScreenChanged { baseline_dhash },
+                                "Watching locally ($0) — I'll notify you as soon as the screen changes."
+                                    .to_string(),
+                            )
+                        }
+                        crate::shortcuts::ParsedWatchIntent::ScreenStabilized {
+                            stable_polls_required,
+                        } => (
+                            crate::watch::WatchCondition::ScreenStabilized {
+                                stable_polls_required,
+                            },
+                            "Watching this window locally ($0) — I'll notify you once activity stabilizes."
+                                .to_string(),
+                        ),
+                    };
+                    self.watch_eye.start(
+                        self.privacy.redact_text(&active_goal),
+                        condition,
+                        now_utc_secs,
+                        crate::watch::DEFAULT_WATCH_TTL_SECS,
+                    );
+                    {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        inner.last_reply = reply.clone();
+                        if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
+                            inner.state = next;
+                        }
                     }
+                    on_progress(AgentProgressEvent::Completed {
+                        reply,
+                        steps_executed: 0,
+                    });
+                    return self.snapshot(now_utc_secs);
                 }
-                on_progress(AgentProgressEvent::Completed {
-                    reply,
-                    steps_executed: 0,
-                });
-                return self.snapshot(now_utc_secs);
             }
 
             // Capture redacted screenshot when available; fail-closed on PrivacyBlocked.

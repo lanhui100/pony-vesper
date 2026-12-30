@@ -260,16 +260,114 @@ pub fn is_deictic_closeup_query(text: &str) -> bool {
         || text.contains("放大看")
 }
 
-/// Detects natural-language commands asking Vesper to watch the active window/screen until finished.
-pub fn is_watch_command(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    lower.starts_with("watch this")
+/// Parsed natural-language `WatchEye` intent covering all four `$0` local watch presets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedWatchIntent {
+    TitleContains(String),
+    TitleChanged,
+    ScreenChanged,
+    ScreenStabilized { stable_polls_required: u8 },
+}
+
+fn extract_watch_needle(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_matches('「')
+        .trim_matches('」')
+        .trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Parses natural-language commands asking Vesper to watch the active window/screen locally (`$0`).
+pub fn parse_watch_command(text: &str) -> Option<ParsedWatchIntent> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1) TitleContains presets (EN / ZH)
+    for prefix in [
+        "watch until title contains ",
+        "watch for title containing ",
+        "tell me when title says ",
+        "tell me when title contains ",
+        "notify me when title contains ",
+        "watch for ",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            // Avoid stealing "watch for title change" / "watch for screen change"
+            let rest_lower = rest.trim().to_ascii_lowercase();
+            if rest_lower.starts_with("title change") || rest_lower.starts_with("screen change") {
+                break;
+            }
+            if let Some(needle) = extract_watch_needle(rest) {
+                return Some(ParsedWatchIntent::TitleContains(needle));
+            }
+        }
+    }
+    for prefix in ["盯住标题出现", "等标题包含", "标题出现", "标题包含"] {
+        if let Some(idx) = trimmed.find(prefix) {
+            let rest = &trimmed[idx + prefix.len()..];
+            let rest = rest
+                .trim_end_matches("告诉我")
+                .trim_end_matches("提醒我")
+                .trim_end_matches("时")
+                .trim();
+            if let Some(needle) = extract_watch_needle(rest) {
+                return Some(ParsedWatchIntent::TitleContains(needle));
+            }
+        }
+    }
+
+    // 2) TitleChanged presets (EN / ZH)
+    if lower.contains("title change")
+        || lower.contains("title changes")
+        || trimmed.contains("标题变化")
+        || trimmed.contains("标题变了")
+    {
+        return Some(ParsedWatchIntent::TitleChanged);
+    }
+
+    // 3) ScreenChanged presets (EN / ZH)
+    if lower.contains("screen change")
+        || lower.contains("screen changes")
+        || lower.contains("something changes")
+        || lower.contains("when anything changes")
+        || trimmed.contains("屏幕变化")
+        || trimmed.contains("画面变化")
+        || trimmed.contains("画面变了")
+    {
+        return Some(ParsedWatchIntent::ScreenChanged);
+    }
+
+    // 4) ScreenStabilized presets (EN / ZH)
+    if lower.starts_with("watch this")
         || lower.contains("tell me when this finishes")
         || lower.contains("tell me when it finishes")
         || lower.contains("notify me when done")
-        || text.contains("盯住这个")
-        || text.contains("完成后告诉我")
-        || text.contains("结束时提醒我")
+        || trimmed.contains("盯住这个")
+        || trimmed.contains("完成后告诉我")
+        || trimmed.contains("结束时提醒我")
+    {
+        return Some(ParsedWatchIntent::ScreenStabilized {
+            stable_polls_required: 3,
+        });
+    }
+
+    None
+}
+
+/// Detects natural-language commands asking Vesper to watch the active window/screen locally (`$0`).
+pub fn is_watch_command(text: &str) -> bool {
+    parse_watch_command(text).is_some()
 }
 
 #[cfg(test)]
@@ -338,5 +436,40 @@ mod tests {
         assert!(is_watch_command("tell me when this finishes"));
         assert!(is_watch_command("完成后告诉我"));
         assert!(!is_watch_command("open calculator"));
+    }
+
+    #[test]
+    fn v021_parse_watch_command_covers_all_four_presets_en_and_zh() {
+        assert_eq!(
+            parse_watch_command("notify me when title contains Build Passed"),
+            Some(ParsedWatchIntent::TitleContains("Build Passed".into()))
+        );
+        assert_eq!(
+            parse_watch_command("标题包含 编译完成 告诉我"),
+            Some(ParsedWatchIntent::TitleContains("编译完成".into()))
+        );
+        assert_eq!(
+            parse_watch_command("tell me when title changes"),
+            Some(ParsedWatchIntent::TitleChanged)
+        );
+        assert_eq!(
+            parse_watch_command("标题变化时提醒我"),
+            Some(ParsedWatchIntent::TitleChanged)
+        );
+        assert_eq!(
+            parse_watch_command("notify me when screen changes"),
+            Some(ParsedWatchIntent::ScreenChanged)
+        );
+        assert_eq!(
+            parse_watch_command("画面变化提醒我"),
+            Some(ParsedWatchIntent::ScreenChanged)
+        );
+        assert_eq!(
+            parse_watch_command("watch this and tell me when it finishes"),
+            Some(ParsedWatchIntent::ScreenStabilized {
+                stable_polls_required: 3
+            })
+        );
+        assert_eq!(parse_watch_command("open firefox"), None);
     }
 }

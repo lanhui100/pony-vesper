@@ -2,7 +2,7 @@
 //! with per-process random synthetic_event_tag, RAII CaptureHideGuard, and full TOCTOU checks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use pony_vesper_safety::generate_random_bytes_32;
@@ -25,6 +25,7 @@ pub struct MockOverlayWindow {
     pub hidden_count: AtomicUsize,
     pub restore_count: AtomicUsize,
     pub currently_hidden: AtomicBool,
+    pub dock_code: AtomicU8,
 }
 
 impl MockOverlayWindow {
@@ -37,6 +38,7 @@ impl MockOverlayWindow {
             hidden_count: AtomicUsize::new(0),
             restore_count: AtomicUsize::new(0),
             currently_hidden: AtomicBool::new(false),
+            dock_code: AtomicU8::new(1),
         }
     }
 }
@@ -70,6 +72,11 @@ impl OverlayWindowExt for MockOverlayWindow {
     fn restore_after_capture(&self) -> Result<(), PlatformError> {
         self.currently_hidden.store(false, Ordering::SeqCst);
         self.restore_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_dock_position(&self, dock_code: u8) -> Result<(), PlatformError> {
+        self.dock_code.store(dock_code, Ordering::SeqCst);
         Ok(())
     }
 }

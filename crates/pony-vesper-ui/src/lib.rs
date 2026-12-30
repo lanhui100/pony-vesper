@@ -25,4 +25,7 @@ pub use hud::{
     HudViewModel, OnboardingStep, SettingsSavedCallback, UiController, UiError, MAX_CHAT_HISTORY,
 };
 pub use overlay::{OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS};
-pub use settings::{SettingsDraft, SettingsError, SettingsViewModel};
+pub use settings::{
+    MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
+    MAX_VAD_END_GRACE_MS, MIN_VAD_END_GRACE_MS,
+};

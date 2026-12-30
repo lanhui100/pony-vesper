@@ -37,8 +37,8 @@ pub use router::{
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use shortcuts::{
-    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, VoiceShortcut,
-    MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
+    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, parse_watch_command,
+    ParsedWatchIntent, VoiceShortcut, MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
 };
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 pub use update::{
@@ -54,7 +54,7 @@ pub use vision::{
     MAX_ENCODED_PNG_BYTES, ROUTINE_MAX_EDGE,
 };
 pub use watch::{
-    WatchCondition, WatchEye, WatchPollOutcome, DEFAULT_WATCH_TTL_SECS,
+    WatchCondition, WatchEye, WatchPollOutcome, WatchStatusSnapshot, DEFAULT_WATCH_TTL_SECS,
     MIN_WATCH_POLL_INTERVAL_SECS,
 };
 
