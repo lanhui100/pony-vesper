@@ -536,6 +536,109 @@ mod tests {
     }
 
     #[test]
+    fn v021_reject_pending_confirmation_clears_paused_goal_and_approve_rechecks_domain() {
+        let driver = Arc::new(MockPlatformDriver::new());
+        driver.set_window_identity(WindowIdentity {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            bundle_id: None,
+            window_class: "Chrome".into(),
+            window_title: "Docs".into(),
+        });
+        driver.set_target_context(pony_vesper_safety::TargetContext {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            window_id: 7,
+            window_title: "Docs".into(),
+            url_domain: Some("docs.rs".into()),
+            element_role: Some("button".into()),
+            element_label: Some("Pay now".into()),
+            is_password_field: false,
+            ui_state_hash: "docs-hash".into(),
+        });
+
+        let transport = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            proposed_action: Some(Action::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Left,
+            }),
+            proposed_actions: vec![Action::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Left,
+            }],
+            annotations: Vec::new(),
+            done: false,
+            assistant_reply: "Click pay".into(),
+            actual_cost_micros: Some(1_000),
+        }));
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-v021", true, 60)),
+            Arc::new(PrivacyShield::default()),
+            driver.clone(),
+            Arc::new(CostGuard::new(100_000, 1_000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport,
+        );
+
+        let snap = engine
+            .run_multistep_goal(
+                "complete checkout",
+                TriggerSource::TextUi,
+                1000,
+                4,
+                2_000,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("run_multistep_goal: {e}"));
+        assert!(snap.pending_confirmation.is_some());
+        assert!(engine.has_paused_goal());
+
+        // Rejecting must clear BOTH pending_confirmation AND paused_goal so no stale Resume remains.
+        let rejected = engine
+            .reject_pending_confirmation(1005)
+            .unwrap_or_else(|e| panic!("reject: {e}"));
+        assert!(rejected.pending_confirmation.is_none());
+        assert!(!engine.has_paused_goal());
+
+        // Start again and verify approve_pending_confirmation re-checks sensitive browser domain.
+        let snap2 = engine
+            .run_multistep_goal(
+                "complete checkout again",
+                TriggerSource::TextUi,
+                1010,
+                4,
+                2_000,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("run_multistep_goal 2: {e}"));
+        let token_id = snap2
+            .pending_confirmation
+            .as_ref()
+            .map(|c| c.token_id.clone())
+            .unwrap_or_else(|| panic!("expected token"));
+
+        driver.set_target_context(pony_vesper_safety::TargetContext {
+            pid: 42,
+            process_path: "/usr/bin/chrome".into(),
+            window_id: 7,
+            window_title: "Bank".into(),
+            url_domain: Some("chase.com".into()),
+            element_role: Some("button".into()),
+            element_label: Some("Pay now".into()),
+            is_password_field: false,
+            ui_state_hash: "docs-hash".into(),
+        });
+        let err =
+            engine.approve_pending_confirmation(&token_id, ApprovalChannel::OutOfBandUiClick, 1012);
+        assert!(
+            err.is_err(),
+            "sensitive browser domain must fail closed on approval"
+        );
+    }
+
+    #[test]
     fn phase1_audit_regressions_domain_pause_kill_and_unfenced_json() {
         let shield = PrivacyShield::default();
         // Port, scheme, userinfo, and auth-label normalization

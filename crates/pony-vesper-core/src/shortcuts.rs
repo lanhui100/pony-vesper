@@ -175,11 +175,43 @@ pub fn is_valid_open_target(raw: &str) -> bool {
         } else {
             return false;
         };
-        if target.chars().any(|c| c.is_whitespace()) {
+        if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return false;
         }
-        let host = rest.split('/').next().unwrap_or("");
-        return !host.is_empty() && !host.starts_with('.');
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some((v6, after_close)) = after_open.split_once(']') else {
+                return false;
+            };
+            if v6.is_empty() || !v6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+                return false;
+            }
+            if !after_close.is_empty() {
+                let Some(port) = after_close.strip_prefix(':') else {
+                    return false;
+                };
+                if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                    return false;
+                }
+            }
+            return true;
+        } else if let Some((h, port)) = authority.split_once(':') {
+            if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+            h
+        } else {
+            authority
+        };
+        return !host.is_empty()
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
     }
     !(target.contains(':') || target.contains('/') || target.contains('\\'))
 }
@@ -273,6 +305,23 @@ mod tests {
             }]
         );
         assert_eq!(parsed[3].trigger, "greet");
+    }
+
+    #[test]
+    fn open_target_rejects_userinfo_query_fragment_and_invalid_ports() {
+        let md = r#"
+- "bad1" => open https://user@evil.example/path
+- "bad2" => open https://?q=1
+- "bad3" => open https://#frag
+- "bad4" => open https://:443
+- "bad5" => open https://example.com:0
+- "ok1" => open https://example.com:8443/docs?x=1#top
+- "ok2" => open http://[::1]:11434/v1
+"#;
+        let parsed = parse_shortcuts_markdown(md);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].trigger, "ok1");
+        assert_eq!(parsed[1].trigger, "ok2");
     }
 
     #[test]

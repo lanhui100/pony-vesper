@@ -1227,6 +1227,9 @@ impl AgentEngine {
         }
 
         let live_ctx = self.platform.active_target_context()?;
+        self.privacy
+            .check_browser_domain_allowed(&live_ctx.process_path, live_ctx.url_domain.as_deref())
+            .map_err(|e| CoreError::Platform(PlatformError::PrivacyBlocked(e)))?;
         let gen_id = self.platform.current_generation();
         let approved =
             match self
@@ -1292,6 +1295,8 @@ impl AgentEngine {
         {
             let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
             inner.pending_confirmation = None;
+            inner.paused_goal = None;
+            inner.pause_reason = None;
             if matches!(inner.state, AgentState::Confirming { .. }) {
                 inner.state = transition(&inner.state, AgentEvent::ConfirmationRejected)?;
             }

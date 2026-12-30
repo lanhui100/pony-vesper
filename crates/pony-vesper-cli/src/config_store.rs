@@ -198,11 +198,70 @@ pub fn deserialize_settings(raw: &str) -> Result<SettingsDraft, ConfigStoreError
 /// Loads and validates persisted non-secret settings from `path`.
 /// Returns `Ok(None)` when the file does not exist yet.
 pub fn load_settings(path: &Path) -> Result<Option<SettingsDraft>, ConfigStoreError> {
-    let file = match File::open(path) {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ConfigStoreError::Io(e)),
+    };
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+        return Err(ConfigStoreError::InvalidSchema(
+            "settings file must be a regular non-symlink file",
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ConfigStoreError::Io(e)),
     };
+    let fd_meta = file.metadata()?;
+    if fd_meta.file_type().is_symlink() || !fd_meta.file_type().is_file() {
+        return Err(ConfigStoreError::InvalidSchema(
+            "opened settings descriptor is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            return Err(ConfigStoreError::InvalidSchema(
+                "settings file changed during open",
+            ));
+        }
+    }
 
     let mut buf = Vec::new();
     let cap = (MAX_CONFIG_FILE_BYTES as u64).saturating_add(1);
@@ -410,5 +469,22 @@ mod tests {
             deserialize_settings(negative_budget),
             Err(ConfigStoreError::InvalidSchema(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_settings_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("pony-vesper-cfg-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let real = dir.join("real.json");
+        let link = dir.join("settings.json");
+        save_settings(&real, &sample_draft()).unwrap_or_else(|e| panic!("save: {e}"));
+        symlink(&real, &link).unwrap_or_else(|e| panic!("symlink: {e}"));
+        let err = load_settings(&link);
+        assert!(matches!(err, Err(ConfigStoreError::InvalidSchema(_))));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

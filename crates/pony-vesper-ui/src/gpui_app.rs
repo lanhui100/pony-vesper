@@ -276,10 +276,16 @@ impl PonyVesperHudView {
                         if let Some(watch_tts) = ctrl.take_pending_watch_tts() {
                             let tts = ctrl.tts_arc();
                             let eng = ctrl.engine_arc();
+                            let run_epoch = ctrl.run_epoch_arc();
+                            let captured_epoch =
+                                run_epoch.load(std::sync::atomic::Ordering::Acquire);
                             let _ = std::thread::Builder::new()
                                 .name("vesper-watch-tts".into())
                                 .spawn(move || {
-                                    if !eng.is_interrupted() {
+                                    if run_epoch.load(std::sync::atomic::Ordering::Acquire)
+                                        == captured_epoch
+                                        && !eng.is_interrupted()
+                                    {
                                         let _ = tts.speak(&watch_tts);
                                     }
                                 });

@@ -265,16 +265,25 @@ pub fn parse_assistant_reply_text(body: &str) -> Result<String, LlmError> {
         return Ok(content.to_string());
     }
 
-    // 2. Anthropic Messages API: content[0].text
-    if let Some(text) = obj
-        .get("content")
-        .and_then(JsonValue::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(JsonValue::as_object)
-        .and_then(|b| b.get("text"))
-        .and_then(JsonValue::as_str)
-    {
-        return Ok(text.to_string());
+    // 2. Anthropic Messages API: iterate `content` blocks, skipping non-text blocks
+    // (such as extended-thinking `{"type":"thinking",...}` or `redacted_thinking`).
+    if let Some(arr) = obj.get("content").and_then(JsonValue::as_array) {
+        let mut parts = Vec::new();
+        for block in arr {
+            if let Some(b) = block.as_object() {
+                let kind = b.get("type").and_then(JsonValue::as_str);
+                if matches!(kind, None | Some("text")) {
+                    if let Some(text) = b.get("text").and_then(JsonValue::as_str) {
+                        if !text.is_empty() {
+                            parts.push(text);
+                        }
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Ok(parts.join("\n"));
+        }
     }
 
     Err(LlmError::Transport(
@@ -358,8 +367,9 @@ pub fn post_json_with_transient_retry<E: RawHttpExecutor>(
     }
 }
 
-fn extract_balanced_json_object(input: &str) -> Option<&str> {
+fn extract_all_balanced_json_objects(input: &str) -> Vec<&str> {
     let bytes = input.as_bytes();
+    let mut out = Vec::new();
     let mut start_opt = None;
     let mut depth = 0usize;
     let mut in_str = false;
@@ -387,23 +397,22 @@ fn extract_balanced_json_object(input: &str) -> Option<&str> {
             b'}' if depth > 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    if let Some(start) = start_opt {
-                        return Some(&input[start..=idx]);
+                    if let Some(start) = start_opt.take() {
+                        out.push(&input[start..=idx]);
                     }
                 }
             }
             _ => {}
         }
     }
-    None
+    out
 }
 
-fn extract_json_object_slice(raw: &str) -> Option<&str> {
+fn extract_json_object_candidates(raw: &str) -> Vec<&str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Some(trimmed);
-    }
-    // Check fenced ```json ... ``` or ``` ... ``` blocks (both multi-line and single-line).
+    let mut candidates = Vec::new();
+
+    // 1. Prefer fenced ```json ... ``` or ``` ... ``` blocks first.
     let mut rest = trimmed;
     while let Some(start_fence) = rest.find("```") {
         let after = &rest[start_fence + 3..];
@@ -414,20 +423,28 @@ fn extract_json_object_slice(raw: &str) -> Option<&str> {
             } else {
                 inside
             };
-            let candidate = body.trim();
-            if candidate.starts_with('{') && candidate.ends_with('}') {
-                return Some(candidate);
-            }
-            if let Some(balanced) = extract_balanced_json_object(candidate) {
-                return Some(balanced);
-            }
+            candidates.extend(extract_all_balanced_json_objects(body.trim()));
             rest = &after[end_fence + 3..];
         } else {
             break;
         }
     }
-    // Fallback: extract first balanced top-level `{ ... }` object amidst unfenced prose.
-    extract_balanced_json_object(trimmed)
+
+    // 2. Also collect all balanced top-level `{ ... }` objects from the full text.
+    for obj in extract_all_balanced_json_objects(trimmed) {
+        if !candidates.contains(&obj) {
+            candidates.push(obj);
+        }
+    }
+    candidates
+}
+
+fn is_plan_like_object(obj: &std::collections::BTreeMap<String, JsonValue>) -> bool {
+    obj.contains_key("reply")
+        || obj.contains_key("actions")
+        || obj.contains_key("action")
+        || obj.contains_key("annotations")
+        || obj.contains_key("done")
 }
 
 fn json_i32(v: &JsonValue) -> Option<i32> {
@@ -574,54 +591,65 @@ pub fn parse_structured_plan_response(
     vision: Option<&EncodedVisionFrame>,
     privacy: &PrivacyShield,
 ) -> LlmPlanResponse {
-    if let Some(json_slice) = extract_json_object_slice(raw_reply) {
-        if let Ok(JsonValue::Object(obj)) = parse_json(json_slice) {
-            let reply = obj
-                .get("reply")
-                .and_then(JsonValue::as_str)
-                .map(|r| privacy.redact_text(r))
-                .unwrap_or_default();
-
-            let mut actions = Vec::new();
-            if let Some(arr) = obj.get("actions").and_then(JsonValue::as_array) {
-                for item in arr.iter().take(MAX_BATCH_ACTIONS) {
-                    if let Some(a_obj) = item.as_object() {
-                        if let Some(act) = parse_action_obj(a_obj, vision) {
-                            actions.push(act);
-                        }
-                    }
-                }
-            } else if let Some(a_obj) = obj.get("action").and_then(JsonValue::as_object) {
-                if let Some(act) = parse_action_obj(a_obj, vision) {
-                    actions.push(act);
-                }
+    let mut chosen_obj = None;
+    let mut fallback_obj = None;
+    for candidate in extract_json_object_candidates(raw_reply) {
+        if let Ok(JsonValue::Object(obj)) = parse_json(candidate) {
+            if is_plan_like_object(&obj) {
+                chosen_obj = Some(obj);
+                break;
             }
-
-            let mut annotations = Vec::new();
-            if let Some(arr) = obj.get("annotations").and_then(JsonValue::as_array) {
-                for item in arr.iter().take(MAX_ANNOTATIONS_PER_TURN) {
-                    if let Some(an_obj) = item.as_object() {
-                        if let Some(ann) = parse_annotation_obj(an_obj, vision, privacy) {
-                            annotations.push(ann);
-                        }
-                    }
-                }
+            if fallback_obj.is_none() {
+                fallback_obj = Some(obj);
             }
-
-            let done = obj
-                .get("done")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(actions.is_empty());
-
-            return LlmPlanResponse {
-                proposed_action: actions.first().cloned(),
-                proposed_actions: actions,
-                annotations,
-                done,
-                assistant_reply: reply,
-                actual_cost_micros: None,
-            };
         }
+    }
+    if let Some(obj) = chosen_obj.or(fallback_obj) {
+        let reply = obj
+            .get("reply")
+            .and_then(JsonValue::as_str)
+            .map(|r| privacy.redact_text(r))
+            .unwrap_or_default();
+
+        let mut actions = Vec::new();
+        if let Some(arr) = obj.get("actions").and_then(JsonValue::as_array) {
+            for item in arr.iter().take(MAX_BATCH_ACTIONS) {
+                if let Some(a_obj) = item.as_object() {
+                    if let Some(act) = parse_action_obj(a_obj, vision) {
+                        actions.push(act);
+                    }
+                }
+            }
+        } else if let Some(a_obj) = obj.get("action").and_then(JsonValue::as_object) {
+            if let Some(act) = parse_action_obj(a_obj, vision) {
+                actions.push(act);
+            }
+        }
+
+        let mut annotations = Vec::new();
+        if let Some(arr) = obj.get("annotations").and_then(JsonValue::as_array) {
+            for item in arr.iter().take(MAX_ANNOTATIONS_PER_TURN) {
+                if let Some(an_obj) = item.as_object() {
+                    if let Some(ann) = parse_annotation_obj(an_obj, vision, privacy) {
+                        annotations.push(ann);
+                    }
+                }
+            }
+        }
+
+        let done = obj
+            .get("done")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(actions.is_empty());
+
+        return LlmPlanResponse {
+            proposed_action: actions.first().cloned(),
+            proposed_actions: actions,
+            annotations,
+            done,
+            assistant_reply: reply,
+            actual_cost_micros: None,
+        };
     }
 
     LlmPlanResponse {
@@ -806,6 +834,26 @@ mod tests {
             Err(e) => panic!("local build failed: {e}"),
         };
         assert!(encode_wire_request(&local_cfg, &local_req).is_ok());
+    }
+
+    #[test]
+    fn anthropic_thinking_blocks_and_multi_object_prose_json_parse_cleanly() {
+        let privacy = PrivacyShield::default();
+        let raw_anthropic = r#"{"content":[{"type":"thinking","thinking":"step 1"},{"type":"text","text":"Note {ok} before plan {\"reply\":\"Clicked\",\"done\":true,\"actions\":[{\"type\":\"press_key\",\"key\":\"Tab\"}]}"}]}"#;
+        let assistant_text = parse_assistant_reply_text(raw_anthropic)
+            .unwrap_or_else(|e| panic!("thinking block parse: {e}"));
+        assert!(assistant_text.contains("Clicked"));
+
+        let plan = parse_structured_plan_response(&assistant_text, None, &privacy);
+        assert_eq!(plan.assistant_reply, "Clicked");
+        assert!(plan.done);
+        assert_eq!(plan.proposed_actions.len(), 1);
+
+        let multi_obj = r#"{"meta":"ignored"} some prose {"reply":"Second wins","done":false,"actions":[{"type":"press_key","key":"Enter"}]}"#;
+        let plan2 = parse_structured_plan_response(multi_obj, None, &privacy);
+        assert_eq!(plan2.assistant_reply, "Second wins");
+        assert!(!plan2.done);
+        assert_eq!(plan2.proposed_actions.len(), 1);
     }
 
     #[test]

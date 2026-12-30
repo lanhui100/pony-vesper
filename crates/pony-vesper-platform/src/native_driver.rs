@@ -736,6 +736,8 @@ impl PlatformDriver for NativePlatformDriver {
         let (live_id, live_window_id) = os_backend::active_window_info()?;
         self.privacy.check_window_allowed(&live_id)?;
         let live_ctx = self.target_context_from_info(live_id, live_window_id);
+        self.privacy
+            .check_browser_domain_allowed(&live_ctx.process_path, live_ctx.url_domain.as_deref())?;
         if live_ctx.pid != approved.target_pid()
             || live_ctx.window_id != approved.window_id()
             || live_ctx.ui_state_hash != approved.ui_state_hash()
