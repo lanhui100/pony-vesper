@@ -9,8 +9,8 @@ use pony_vesper_platform::{
     ExecutionReceipt, InputGuard, ObservedInputEvent, PlatformDriver, PlatformError, UiTreeSnapshot,
 };
 use pony_vesper_safety::{
-    Action, ApprovalChannel, ConfirmationToken, GateDecision, PrivacyShield, SafetyError,
-    SafetyGate, TriggerSource,
+    is_terminal_process, Action, ApprovalChannel, ConfirmationToken, GateDecision, PrivacyShield,
+    SafetyError, SafetyGate, TriggerSource,
 };
 
 use crate::cost::{CostError, CostGuard, CostSnapshot};
@@ -33,6 +33,71 @@ pub const MAX_TRANSIENT_LLM_RETRIES: u8 = 1;
 /// Maximum consecutive recoverable single-step errors (malformed step or non-security execution failure)
 /// before aborting or pausing the multi-step loop.
 pub const MAX_CONSECUTIVE_STEP_ERRORS: u8 = 2;
+
+/// Detects an unsaved-work confirmation prompt ("leave without saving", "unsaved changes", etc.)
+/// in the active window title or accessibility tree so the agent pauses and asks the user
+/// (`leave` or `stay`) instead of autonomously dismissing unsaved changes.
+pub fn detect_unsaved_work_dialog(ui_tree: &UiTreeSnapshot, window_title: &str) -> Option<String> {
+    const PATTERNS: &[&str] = &[
+        "unsaved changes",
+        "leave without saving",
+        "don't save",
+        "do not save",
+        "discard changes",
+        "save changes before",
+        "changes you made may not be saved",
+        "leave site?",
+        "未保存的更改",
+        "不保存",
+        "放弃更改",
+        "离开此网站",
+    ];
+    let title_lower = window_title.to_ascii_lowercase();
+    for pat in PATTERNS {
+        if title_lower.contains(pat) {
+            return Some(format!("dialog title matched '{pat}'"));
+        }
+    }
+    for node in &ui_tree.nodes {
+        let lbl = node.label.to_ascii_lowercase();
+        for pat in PATTERNS {
+            if lbl.contains(pat) {
+                return Some(format!("UI element matched '{pat}'"));
+            }
+        }
+    }
+    None
+}
+
+/// When targeting a terminal process, splits any `TypeText` ending with `\n`/`\r\n` into a
+/// separate `TypeText` (without trailing newline) followed by `PressKey("Enter")` so text is
+/// guaranteed to land in the terminal before Enter submits it.
+pub fn split_terminal_type_and_enter(actions: Vec<Action>, is_terminal: bool) -> Vec<Action> {
+    if !is_terminal {
+        return actions;
+    }
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        if let Action::TypeText { text } = act {
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            let had_newline = trimmed.len() < text.len();
+            if had_newline && !trimmed.is_empty() {
+                out.push(Action::TypeText {
+                    text: trimmed.to_string(),
+                });
+                out.push(Action::PressKey {
+                    key: "Enter".to_string(),
+                    modifiers: Vec::new(),
+                });
+            } else {
+                out.push(Action::TypeText { text });
+            }
+        } else {
+            out.push(act);
+        }
+    }
+    out
+}
 
 /// Live progress events emitted during multi-step Observe -> Plan -> Act -> Verify execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -783,12 +848,32 @@ impl AgentEngine {
         let mut consecutive_step_errors: u8 = 0;
         let mut steps_executed = 0usize;
 
+        let is_unsaved_answer = |raw: &str| {
+            let trimmed = raw.trim().trim_end_matches(['.', '!', '。', '！']).trim();
+            matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "leave"
+                    | "stay"
+                    | "don't save"
+                    | "discard"
+                    | "save"
+                    | "离开"
+                    | "留下"
+                    | "不保存"
+                    | "保存"
+            )
+        };
+
         for step_idx in 0..(max_steps as usize) {
             // Drain any mid-task user steering instructions queued while executing.
+            let mut steering_answered_unsaved = false;
             {
                 if let Ok(mut inner) = self.inner.lock() {
                     if !inner.steering_queue.is_empty() {
                         for steer in inner.steering_queue.drain(..) {
+                            if is_unsaved_answer(&steer) {
+                                steering_answered_unsaved = true;
+                            }
                             active_goal.push_str("\n[USER_STEERING]: ");
                             active_goal.push_str(&steer);
                         }
@@ -805,6 +890,19 @@ impl AgentEngine {
                     ui_tree.context.url_domain.as_deref(),
                 )
                 .map_err(|e| CoreError::Platform(PlatformError::PrivacyBlocked(e)))?;
+
+            // DRM protected media check BEFORE any screenshot capture (including WatchEye ScreenChanged).
+            let active_win_id = pony_vesper_safety::WindowIdentity {
+                pid: ui_tree.context.pid,
+                process_path: ui_tree.context.process_path.clone(),
+                bundle_id: None,
+                window_class: String::new(),
+                window_title: ui_tree.context.window_title.clone(),
+            };
+            let drm_media_reason = self
+                .privacy
+                .is_protected_media_window(&active_win_id, ui_tree.context.url_domain.as_deref());
+            let drm_media_paused = drm_media_reason.is_some();
 
             on_progress(AgentProgressEvent::StepStarted {
                 step: step_idx + 1,
@@ -833,6 +931,13 @@ impl AgentEngine {
                                 .to_string(),
                         ),
                         crate::shortcuts::ParsedWatchIntent::ScreenChanged => {
+                            if let Some(reason) = drm_media_reason {
+                                return Err(CoreError::Platform(PlatformError::PrivacyBlocked(
+                                    pony_vesper_safety::PrivacyError::ProtectedMediaPlayback {
+                                        reason,
+                                    },
+                                )));
+                            }
                             let buf = self
                                 .platform
                                 .capture_screenshot(&self.privacy, None)
@@ -880,6 +985,64 @@ impl AgentEngine {
                 }
             }
 
+            // Unsaved-work dialog detection: pause and ask user ("leave" or "stay") unless
+            // this step received an explicit leave/stay steering answer or top-level single-line goal.
+            let user_answered_unsaved = steering_answered_unsaved
+                || (step_idx == 0 && !active_goal.contains('\n') && is_unsaved_answer(&active_goal));
+            if !user_answered_unsaved {
+                if let Some(_unsaved_hint) =
+                    detect_unsaved_work_dialog(&ui_tree, &ui_tree.context.window_title)
+                {
+                    let pause_reason =
+                        "Unsaved work dialog detected — say 'leave' or 'stay'".to_string();
+                    let paused_ok = {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        if matches!(inner.state, AgentState::Interrupted)
+                            || self.platform.current_generation() != gen_before_plan
+                        {
+                            false
+                        } else {
+                            let planning_state = if matches!(
+                                inner.state,
+                                AgentState::Idle
+                                    | AgentState::Listening
+                                    | AgentState::Failed { .. }
+                            ) {
+                                transition(&inner.state, AgentEvent::StartPlanning).ok()
+                            } else {
+                                Some(inner.state.clone())
+                            };
+                            if let Some(next) = planning_state
+                                .and_then(|s| transition(&s, AgentEvent::HumanPause).ok())
+                            {
+                                inner.state = next;
+                                inner.last_reply = pause_reason.clone();
+                                inner.pause_reason = Some(pause_reason.clone());
+                                inner.paused_goal = Some(PausedGoal {
+                                    goal: active_goal,
+                                    source,
+                                    step_history,
+                                    remaining_steps: max_steps.saturating_sub(step_idx as u8).max(1),
+                                    last_dhash,
+                                    estimated_cost_per_step,
+                                    reason: pause_reason.clone(),
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if paused_ok {
+                        on_progress(AgentProgressEvent::Paused {
+                            reason: pause_reason,
+                            step: step_idx + 1,
+                        });
+                    }
+                    return self.snapshot(now_utc_secs);
+                }
+            }
+
             // Capture redacted screenshot when available; fail-closed on PrivacyBlocked.
             let is_deictic =
                 step_idx == 0 && crate::shortcuts::is_deictic_closeup_query(&active_goal);
@@ -892,7 +1055,10 @@ impl AgentEngine {
             };
             let cursor_pos = self.platform.cursor_position();
             let remaining = max_steps.saturating_sub(step_idx as u8);
-            let vision_frame = match self.platform.capture_screenshot(&self.privacy, None) {
+            let vision_frame = if drm_media_paused {
+                None
+            } else {
+                match self.platform.capture_screenshot(&self.privacy, None) {
                 Ok(buf) => {
                     let pre_dhash = crate::vision::compute_frame_dhash(&buf).ok();
                     let changed = pre_dhash
@@ -989,6 +1155,7 @@ impl AgentEngine {
                     return Err(CoreError::Platform(PlatformError::PrivacyBlocked(pe)));
                 }
                 Err(_) => None,
+                }
             };
 
             let reservation = self.cost.reserve(estimated_cost_per_step, now_utc_secs)?;
@@ -1221,7 +1388,10 @@ impl AgentEngine {
             }
 
             let safe_reply = self.privacy.redact_text(&resp.assistant_reply);
-            let actions = resp.all_actions();
+            let actions = split_terminal_type_and_enter(
+                resp.all_actions(),
+                is_terminal_process(&ui_tree.context.process_path),
+            );
             let annotations: Vec<GuideAnnotation> = resp
                 .annotations
                 .iter()

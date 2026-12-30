@@ -360,6 +360,36 @@ impl SafetyGate {
             return RiskLevel::HighRisk;
         }
 
+        // Messages to a human (chat/email apps or webmail) ALWAYS require OOB confirmation
+        // on Enter/Return (excluding Shift+Enter newline) or Send/Submit click, even when dictated.
+        if is_human_messaging_target(ctx) {
+            match action {
+                Action::PressKey { key, modifiers }
+                    if (key.eq_ignore_ascii_case("enter")
+                        || key.eq_ignore_ascii_case("return")
+                        || key.eq_ignore_ascii_case("numpadenter")
+                        || key.eq_ignore_ascii_case("kp_enter"))
+                        && !modifiers
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case("shift")) =>
+                {
+                    return RiskLevel::HighRisk;
+                }
+                Action::TypeText { text } if text.contains('\n') || text.contains('\r') => {
+                    return RiskLevel::HighRisk;
+                }
+                Action::Click { .. }
+                    if ctx.element_label.as_deref().is_some_and(|lbl| {
+                        let l = lbl.to_ascii_lowercase();
+                        l.contains("send") || l.contains("reply") || l.contains("发送") || l.contains("回复")
+                    }) =>
+                {
+                    return RiskLevel::HighRisk;
+                }
+                _ => {}
+            }
+        }
+
         if let Action::PressKey { key, .. } = action {
             if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
                 && is_sensitive_window_title(&ctx.window_title)
@@ -574,7 +604,76 @@ fn is_allowed_password_field_key(key: &str, modifiers: &[String]) -> bool {
         || key.eq_ignore_ascii_case("esc")
 }
 
-fn is_terminal_process(process_path: &str) -> bool {
+/// Returns true when `ctx` targets a human-to-human messaging or email application/domain
+/// (where sending a message must always require explicit OOB Allow/Deny confirmation).
+pub fn is_human_messaging_target(ctx: &TargetContext) -> bool {
+    const MESSAGING_PROCS: &[&str] = &[
+        "slack",
+        "discord",
+        "teams",
+        "ms-teams",
+        "wechat",
+        "weixin",
+        "telegram",
+        "whatsapp",
+        "messages",
+        "imessage",
+        "signal",
+        "outlook",
+        "thunderbird",
+        "mail",
+        "lark",
+        "feishu",
+        "dingtalk",
+    ];
+    const MESSAGING_DOMAINS: &[&str] = &[
+        "slack.com",
+        "discord.com",
+        "web.whatsapp.com",
+        "web.telegram.org",
+        "mail.google.com",
+        "outlook.live.com",
+        "outlook.office.com",
+        "teams.microsoft.com",
+        "messages.google.com",
+        "mail.yahoo.com",
+        "mail.proton.me",
+    ];
+
+    let proc_lower = ctx.process_path.to_ascii_lowercase();
+    let file_name = proc_lower.rsplit(['/', '\\']).next().unwrap_or(&proc_lower);
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    if MESSAGING_PROCS
+        .iter()
+        .any(|p| stem == *p || stem.starts_with(&format!("{p}-")))
+    {
+        return true;
+    }
+
+    if let Some(raw_domain) = ctx.url_domain.as_deref() {
+        let trimmed = raw_domain.trim().to_ascii_lowercase();
+        let without_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(&trimmed);
+        let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        let host = host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        if MESSAGING_DOMAINS
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_terminal_process(process_path: &str) -> bool {
     let lower = process_path.to_ascii_lowercase();
     let base = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
     let stem = base.strip_suffix(".exe").unwrap_or(base);

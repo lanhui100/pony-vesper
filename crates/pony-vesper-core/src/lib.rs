@@ -14,7 +14,8 @@ pub(crate) mod vision;
 pub(crate) mod watch;
 
 pub use agent::{
-    AgentEngine, AgentProgressEvent, CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
+    detect_unsaved_work_dialog, split_terminal_type_and_enter, AgentEngine, AgentProgressEvent,
+    CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
     DEFAULT_MAX_MULTISTEP_TURNS, MAX_CONSECUTIVE_STEP_ERRORS, MAX_MULTISTEP_TURNS,
     MAX_TRANSIENT_LLM_RETRIES,
 };
@@ -1166,5 +1167,170 @@ mod tests {
         let res = kill_engine.run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {});
         assert!(matches!(res, Err(CoreError::InterruptedDuringPlanning)));
         assert_eq!(kill_engine.snapshot(1000).unwrap().state, AgentState::Interrupted);
+    }
+
+    #[test]
+    fn v022_item3_drm_pauses_capture_human_msg_confirms_terminal_splits_enter_and_unsaved_pauses() {
+        use pony_vesper_safety::{is_human_messaging_target, GateDecision, RiskLevel, TargetContext};
+
+        // 1) DRM protected media pauses screen capture without failing the task
+        let shield = PrivacyShield::default();
+        let tv_win = WindowIdentity {
+            pid: 100,
+            process_path: "/System/Applications/TV.app/Contents/MacOS/TV".into(),
+            bundle_id: Some("com.apple.TV".into()),
+            window_class: "TV".into(),
+            window_title: "Apple TV".into(),
+        };
+        assert!(shield.is_protected_media_window(&tv_win, None).is_some());
+
+        let browser_win = WindowIdentity {
+            pid: 101,
+            process_path: "/usr/bin/chrome".into(),
+            bundle_id: None,
+            window_class: "Chrome".into(),
+            window_title: "Watch Movie".into(),
+        };
+        assert!(shield
+            .is_protected_media_window(&browser_win, Some("https://www.netflix.com/watch/123"))
+            .is_some());
+        assert!(shield
+            .is_protected_media_window(&browser_win, Some("https://docs.rs/crate"))
+            .is_none());
+
+        let drm_driver = Arc::new(MockPlatformDriver::new());
+        drm_driver.set_target_context(TargetContext {
+            pid: 101,
+            process_path: "/usr/bin/chrome".into(),
+            window_id: 1,
+            window_title: "Netflix".into(),
+            url_domain: Some("netflix.com".into()),
+            element_role: None,
+            element_label: None,
+            is_password_field: false,
+            ui_state_hash: "h-drm".into(),
+        });
+        struct AssertNoVisionTransport;
+        impl LlmTransport for AssertNoVisionTransport {
+            fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                assert!(
+                    req.vision_frame.is_none(),
+                    "DRM playback must pause screenshot capture"
+                );
+                Ok(LlmPlanResponse {
+                    done: true,
+                    assistant_reply: "Video kept playing safely".into(),
+                    actual_cost_micros: Some(10),
+                    ..Default::default()
+                })
+            }
+        }
+        let drm_engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-drm", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            drm_driver,
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            Arc::new(AssertNoVisionTransport),
+        );
+        let snap = drm_engine
+            .run_multistep_goal("pause movie", TriggerSource::VoiceFinal, 1000, 2, 50, |_| {})
+            .expect("drm task succeeds without screenshot");
+        assert_eq!(snap.last_reply, "Video kept playing safely");
+
+        // 2) Human messaging app ALWAYS requires OOB confirmation on Enter (but allows Shift+Enter)
+        let slack_ctx = TargetContext {
+            pid: 200,
+            process_path: r"C:\Users\me\AppData\Local\slack\slack.exe".into(),
+            window_id: 2,
+            window_title: "Slack - #general".into(),
+            url_domain: None,
+            element_role: Some("textbox".into()),
+            element_label: Some("Message #general".into()),
+            is_password_field: false,
+            ui_state_hash: "h-slack".into(),
+        };
+        assert!(is_human_messaging_target(&slack_ctx));
+        let gate = SafetyGate::new("s-msg", true, 30);
+        assert_eq!(
+            gate.classify_with_source(
+                &Action::PressKey {
+                    key: "Enter".into(),
+                    modifiers: vec![],
+                },
+                &slack_ctx,
+                TriggerSource::VoiceFinal,
+            ),
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            gate.classify_with_source(
+                &Action::TypeText {
+                    text: "hello team\n".into(),
+                },
+                &slack_ctx,
+                TriggerSource::VoiceFinal,
+            ),
+            RiskLevel::HighRisk
+        );
+        assert!(matches!(
+            gate.evaluate(
+                Action::PressKey {
+                    key: "Enter".into(),
+                    modifiers: vec!["Shift".into()],
+                },
+                &slack_ctx,
+                TriggerSource::VoiceFinal,
+                1000,
+            ),
+            Ok(GateDecision::Approved(_))
+        ));
+
+        // 3) Terminal TypeText with trailing newline splits into TypeText + PressKey(Enter)
+        let split = split_terminal_type_and_enter(
+            vec![Action::TypeText {
+                text: "explain this error\n".into(),
+            }],
+            true,
+        );
+        assert_eq!(
+            split,
+            vec![
+                Action::TypeText {
+                    text: "explain this error".into(),
+                },
+                Action::PressKey {
+                    key: "Enter".into(),
+                    modifiers: vec![],
+                },
+            ]
+        );
+
+        // 4) Unsaved-work dialog automatically pauses and asks "leave" or "stay"
+        let unsaved_driver = Arc::new(MockPlatformDriver::new());
+        unsaved_driver.set_ui_nodes(vec![UiNode {
+            role: "dialog".into(),
+            label: "You have unsaved changes. Leave without saving?".into(),
+            is_password_field: false,
+            bounds: (100, 100, 400, 200),
+        }]);
+        let unsaved_engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-unsaved", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            unsaved_driver,
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            Arc::new(MockLlmTransport::new(LlmPlanResponse {
+                done: true,
+                assistant_reply: "should pause before LLM".into(),
+                ..Default::default()
+            })),
+        );
+        let paused = unsaved_engine
+            .run_multistep_goal("close tab", TriggerSource::VoiceFinal, 1000, 3, 50, |_| {})
+            .expect("unsaved pauses cleanly");
+        assert_eq!(paused.state, AgentState::Paused);
+        assert!(paused.last_reply.contains("leave"));
+        assert!(unsaved_engine.has_paused_goal());
     }
 }

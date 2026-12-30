@@ -7,7 +7,8 @@ pub(crate) mod runtime;
 
 pub use crypto::{ct_eq, generate_random_bytes_32, hex_encode, hmac_sha256, sha256};
 pub use gate::{
-    Action, ApprovalChannel, ApprovedAction, ConfirmationToken, GateDecision, MouseButton,
+    is_human_messaging_target, is_terminal_process, Action, ApprovalChannel, ApprovedAction,
+    ConfirmationToken, GateDecision, MouseButton,
     Reversibility, RiskLevel, SafetyError, SafetyGate, TargetContext, TriggerSource,
     MAX_CONFIRMATION_TTL_SECS, MAX_PENDING_CONFIRMATIONS,
 };
