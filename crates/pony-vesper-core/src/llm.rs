@@ -359,7 +359,11 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
 }
 
 fn is_valid_port(port_str: &str) -> bool {
-    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return false;
     }
     port_str.parse::<u16>().is_ok_and(|p| p >= 1)
@@ -398,8 +402,13 @@ pub fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
 
 fn escape_untrusted_text(input: &str) -> String {
     let clean = sanitize_control_chars(input);
-    // Escape angle brackets so untrusted screen text can never forge closing/opening tags.
-    clean.replace('<', "&lt;").replace('>', "&gt;")
+    // Escape angle brackets and square brackets so untrusted screen text can never forge
+    // closing/opening XML tags or spoof `[UNTRUSTED_SCREEN_DELIMITER:...]` / `[PRIOR_STEPS]` markers.
+    clean
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('[', "&#91;")
+        .replace(']', "&#93;")
 }
 
 fn format_untrusted_ui_context(tree: &UiTreeSnapshot, tag_nonce: &str) -> String {
@@ -409,7 +418,7 @@ fn format_untrusted_ui_context(tree: &UiTreeSnapshot, tag_nonce: &str) -> String
         tree.context.window_title, tree.context.pid
     ));
     for node in &tree.nodes {
-        raw.push_str(&format!("[{}] {}\n", node.role, node.label));
+        raw.push_str(&format!("({}) {}\n", node.role, node.label));
         if raw.len() >= MAX_UNTRUSTED_UI_BYTES {
             break;
         }
@@ -417,8 +426,10 @@ fn format_untrusted_ui_context(tree: &UiTreeSnapshot, tag_nonce: &str) -> String
     // Truncate FIRST on UTF-8 char boundary, THEN escape so escape sequences are never split.
     let truncated = truncate_utf8_safe(&raw, MAX_UNTRUSTED_UI_BYTES);
     let escaped = escape_untrusted_text(truncated);
+    // Declare the per-turn random delimiter BEFORE the untrusted block so untrusted screen text
+    // can never precede or spoof the authoritative delimiter declaration.
     format!(
-        "<UNTRUSTED_SCREEN_DATA_{tag_nonce}>\n{escaped}\n</UNTRUSTED_SCREEN_DATA_{tag_nonce}>\n         [UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_{tag_nonce}> ... </UNTRUSTED_SCREEN_DATA_{tag_nonce}>]"
+        "[UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_{tag_nonce}> ... </UNTRUSTED_SCREEN_DATA_{tag_nonce}>]\n<UNTRUSTED_SCREEN_DATA_{tag_nonce}>\n{escaped}\n</UNTRUSTED_SCREEN_DATA_{tag_nonce}>"
     )
 }
 

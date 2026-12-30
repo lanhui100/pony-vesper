@@ -87,6 +87,12 @@ pub fn encode_wire_request(
     provider: &ProviderConfig,
     req: &LlmPlanRequest,
 ) -> Result<WireHttpRequest, LlmError> {
+    // Defense-in-depth: never send `provider.api_key` to an endpoint that differs from `provider.endpoint_url`.
+    if req.endpoint_url != provider.endpoint_url {
+        return Err(LlmError::Transport(
+            "request endpoint_url does not match active provider endpoint_url".into(),
+        ));
+    }
     let api_key_empty = provider.api_key.expose().trim().is_empty();
     let keyless_loopback = provider.kind == LlmProviderKind::CustomOpenAiCompatible
         && is_loopback_endpoint(&req.endpoint_url)

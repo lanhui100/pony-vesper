@@ -959,6 +959,7 @@ mod os_backend {
         bmi_colors: [u32; 1],
     }
 
+    const _: () = assert!(size_of::<Point>() == 8);
     const _: () = assert!(size_of::<BitmapInfoHeader>() == 40);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<MouseInput>() == 32);
@@ -1716,7 +1717,7 @@ mod os_backend {
     }
 
     pub fn cursor_position() -> Option<(i32, i32)> {
-        ensure_dpi_aware();
+        ensure_dpi_awareness();
         let mut pt = Point { x: 0, y: 0 };
         // SAFETY: `pt` is a valid stack-allocated Win32 POINT struct.
         let ok = unsafe { GetCursorPos(&mut pt) };
@@ -1725,7 +1726,9 @@ mod os_backend {
         }
         // Convert virtual-desktop screen coordinates into screenshot-buffer coordinates
         // matching `capture_screenshot` (origin = SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN).
+        // SAFETY: `GetSystemMetrics` takes plain integer index constants with no pointer args.
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        // SAFETY: `GetSystemMetrics` takes plain integer index constants with no pointer args.
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         Some((pt.x.saturating_sub(vx), pt.y.saturating_sub(vy)))
     }

@@ -180,7 +180,10 @@ mod tests {
         let req = build_plan_request(&cfg, "summarize", Some(&tree)).expect("no panic");
         assert!(req
             .untrusted_ui_context
-            .starts_with("<UNTRUSTED_SCREEN_DATA_"));
+            .starts_with("[UNTRUSTED_SCREEN_DELIMITER: <UNTRUSTED_SCREEN_DATA_"));
+        assert!(req
+            .untrusted_ui_context
+            .contains("\n<UNTRUSTED_SCREEN_DATA_"));
         assert!(!req
             .untrusted_ui_context
             .contains("</untrusted_screen_data>"));
@@ -578,6 +581,7 @@ mod tests {
         for bad in [
             "",
             "http://127.0.0.1:0/v1/chat",
+            "http://127.0.0.1:00080/v1/chat",
             "http://127.0.0.1:+80/v1/chat",
             "http://127.0.0.1:99999/v1/chat",
             "http://localhost@evil.com/v1/chat",
@@ -618,6 +622,15 @@ mod tests {
         assert!(matches!(
             build_plan_request(&ext_cfg, "hi", None),
             Err(LlmError::EmptyApiKey)
+        ));
+
+        // Mismatched provider.endpoint_url vs req.endpoint_url MUST fail closed.
+        let mut cloud_provider =
+            test_provider_cfg(true, "https://api.openai.com/v1/chat/completions");
+        cloud_provider.kind = LlmProviderKind::OpenAi;
+        assert!(matches!(
+            encode_wire_request(&cloud_provider, &req),
+            Err(LlmError::Transport(_))
         ));
 
         // Cloud provider kind on loopback with empty key MUST still fail.

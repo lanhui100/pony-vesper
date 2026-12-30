@@ -829,18 +829,18 @@ impl AgentEngine {
                             {
                                 let mut inner =
                                     self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
-                                inner.last_reply = pause_reason.clone();
-                                inner.paused_goal = Some(PausedGoal {
-                                    goal: active_goal,
-                                    source,
-                                    step_history,
-                                    remaining_steps: remaining.max(1),
-                                    last_dhash,
-                                    estimated_cost_per_step,
-                                    reason: pause_reason.clone(),
-                                });
                                 if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
                                     inner.state = next;
+                                    inner.last_reply = pause_reason.clone();
+                                    inner.paused_goal = Some(PausedGoal {
+                                        goal: active_goal,
+                                        source,
+                                        step_history,
+                                        remaining_steps: remaining.max(1),
+                                        last_dhash,
+                                        estimated_cost_per_step,
+                                        reason: pause_reason.clone(),
+                                    });
                                 }
                             }
                             on_progress(AgentProgressEvent::Paused {
@@ -849,9 +849,13 @@ impl AgentEngine {
                             });
                             return self.snapshot(now_utc_secs);
                         }
-                        if consecutive_no_change_steps == 2 {
+                        if consecutive_no_change_steps == 2
+                            && step_history
+                                .last()
+                                .is_none_or(|e| e.action_summary != "[VERIFY]")
+                        {
                             step_history.push(StepHistoryEntry {
-                                step_index: step_idx.saturating_sub(1),
+                                step_index: step_idx,
                                 action_summary: "[VERIFY]".to_string(),
                                 outcome: "Screen unchanged for 2 consecutive steps; verify target or ask user before retrying"
                                     .to_string(),
@@ -863,10 +867,13 @@ impl AgentEngine {
                         consecutive_no_change_steps = 0;
                         let encoded = if is_deictic {
                             let (cx, cy) = match cursor_pos {
-                                Some((x, y)) if buf.width > 0 && buf.height > 0 => (
-                                    x.clamp(0, buf.width.saturating_sub(1) as i32) as u32,
-                                    y.clamp(0, buf.height.saturating_sub(1) as i32) as u32,
-                                ),
+                                Some((x, y)) if buf.width > 0 && buf.height > 0 => {
+                                    let max_x = i32::try_from(buf.width.saturating_sub(1))
+                                        .unwrap_or(i32::MAX);
+                                    let max_y = i32::try_from(buf.height.saturating_sub(1))
+                                        .unwrap_or(i32::MAX);
+                                    (x.clamp(0, max_x) as u32, y.clamp(0, max_y) as u32)
+                                }
                                 _ => (buf.width / 2, buf.height / 2),
                             };
                             crate::vision::encode_closeup_for_llm(&buf, cx, cy, 640, 480)

@@ -552,6 +552,45 @@ mod tests {
             engine.provider_config().map(|c| c.kind).ok(),
             Some(LlmProviderKind::Anthropic)
         );
+        // Switching provider kind without supplying a new key MUST clear the previous key
+        // so one provider's credential is never sent to another provider.
+        assert_eq!(
+            engine
+                .provider_config()
+                .map(|c| c.api_key.expose().to_string())
+                .ok(),
+            Some(String::new())
+        );
+
+        // Switching to a local loopback endpoint with ZDR enabled succeeds keyless.
+        let loopback = SettingsDraft {
+            endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5-vl:7b".into(),
+            zero_data_retention: true,
+            daily_budget_micros: 5_000_000,
+            wake_word: "vesper".into(),
+            sleep_timeout_secs: 30,
+        };
+        assert!(ui
+            .handle_command(
+                HudCommand::ApplySettings {
+                    draft: loopback,
+                    new_api_key: None,
+                },
+                1_005,
+            )
+            .is_ok());
+        assert_eq!(
+            engine.provider_config().map(|c| c.kind).ok(),
+            Some(LlmProviderKind::CustomOpenAiCompatible)
+        );
+        assert_eq!(
+            engine
+                .provider_config()
+                .map(|c| c.api_key.expose().to_string())
+                .ok(),
+            Some(String::new())
+        );
     }
 
     #[test]

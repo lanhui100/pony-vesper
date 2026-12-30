@@ -965,21 +965,36 @@ impl UiController {
             }
             HudCommand::ApplySettings { draft, new_api_key } => {
                 let mut current_cfg = self.engine.provider_config()?;
+                let next_kind = infer_provider_kind(&draft.endpoint_url);
+                let endpoint_changed = draft.endpoint_url.trim() != current_cfg.endpoint_url.trim();
+                let clear_key_on_switch = endpoint_changed
+                    && (next_kind != current_cfg.kind
+                        || pony_vesper_core::is_loopback_endpoint(draft.endpoint_url.trim()));
                 let next_api_key = match new_api_key {
                     Some(candidate) => {
                         let trimmed = candidate.expose().trim().to_string();
                         if trimmed.is_empty() {
-                            current_cfg.api_key.clone()
+                            if clear_key_on_switch {
+                                Redacted::new(String::new())
+                            } else {
+                                current_cfg.api_key.clone()
+                            }
                         } else {
                             Redacted::new(trimmed)
                         }
                     }
-                    None => current_cfg.api_key.clone(),
+                    None => {
+                        if clear_key_on_switch {
+                            Redacted::new(String::new())
+                        } else {
+                            current_cfg.api_key.clone()
+                        }
+                    }
                 };
                 let key_len = next_api_key.expose().len();
                 let validated_vm = SettingsViewModel::from_masked(draft.clone(), key_len)?;
 
-                current_cfg.kind = infer_provider_kind(&draft.endpoint_url);
+                current_cfg.kind = next_kind;
                 current_cfg.endpoint_url = draft.endpoint_url.clone();
                 current_cfg.model = draft.model.clone();
                 current_cfg.zero_data_retention = draft.zero_data_retention;
