@@ -4,6 +4,13 @@
 
 Rust + GPUI (`=0.3.0`) implementation of **Pony-Vesper**, a voice-first desktop AI assistant with compile-time safety capabilities, fail-closed privacy shielding, ZDR-enforced BYOK LLM routing, and a strictly headless MCP JSON-RPC 2.0 stdio server.
 
+## Highlights in v0.2.2
+
+- **Progress-Gated Long Tasks, Effort Escalation & Adaptive Visual Guide**: Up to `200` progress-gated multi-step turns with transient LLM retries, malformed-response recovery, and `"Thinking harder"` `ReasoningEffort` escalation; semantic `HudBarTone` (`Neutral`/`Amber`/`Red`); persistent draggable overlay annotations (100 cap, Rec. 709 adaptive black/white contrast); and `$0` voice-driven `GuideSession` (`next`/`back`/`done`/`clear the drawings`).
+- **DRM Capture Pause, Human-Message Confirmation & Unsaved-Work Guard**: Automatic capture pause on DRM-protected media (`PrivacyError::ProtectedMediaPlayback`, including `WatchEye`); Allow/Deny confirmation before sending human messages (`Enter`/Send click, while keeping `Shift+Enter` for newlines) vs terminal `split_terminal_type_and_enter`; and auto-pause on unsaved-work dialogs.
+- **`$0` Meta-Controls, Voice-Recorded Skills & Opt-In Personal Memory**: Say-it-at-any-time meta-controls (`stop talking back`, `lower your effort` / `think harder`, `remember that ...`, `forget ...`) and `$0` tab-by-position / switch-back-to-app fast-paths; voice-recorded `$0` Skills (`save that as a skill called ...`, `delete skill ...`, 3x repetition auto-suggest, live password-field exclusion, kill-switch barriers); and opt-in (`enabled: false` default) utterance-only redacted Personal Memory (viewable/undoable/deletable).
+- **90-Day Cost Attribution, Input Hardening & Expressive HUD**: 90-day per-provider cost ledger with atomic `0600` persistence and priority-ordered Settings tabs (always opening at `Model & Keys`); web form date segmented input & placeholder verification plus Windows legacy console (`conhost`/`cmd`/`powershell`) long-text chunking & tighter `SendInput` pacing; and Pony status Mascot (`Listening`/`Thinking`/`Working`/`Asking`/`Sleeping` + Settings toggle) with bounded vector overlay frame animations.
+
 ## Highlights in v0.2.1
 
 - **P0 Security & Protocol Hardening**: Strict URL host/userinfo/port validation for `shortcuts.md` `open` targets; fail-closed domain re-check & paused-goal cleanup on OOB confirmation rejection/approval; lock-free `WatchEye` & non-blocking `SafetyGate` checks; hardened symlink/FIFO-safe config & `shortcuts.md` loading (`O_NOFOLLOW | O_NONBLOCK`, `FILE_FLAG_OPEN_REPARSE_POINT`, post-open regular-file/inode verification); and UTF-8-safe truncation & untrusted-delimiter escaping.
