@@ -222,7 +222,6 @@ mod win32_impl {
         ) -> i32;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut DockRect) -> i32;
-        fn GetSystemMetrics(n_index: i32) -> i32;
         fn SetWindowDisplayAffinity(hwnd: Hwnd, dw_affinity: u32) -> i32;
         fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
         fn CreateWindowExW(
