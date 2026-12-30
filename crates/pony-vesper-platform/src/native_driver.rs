@@ -1952,7 +1952,12 @@ mod os_backend {
     }
 
     pub fn press_key(key: &str, _modifiers: &[String], _tag: u64) -> Result<(), PlatformError> {
-        type_text(key, _tag)
+        type_text(
+            key,
+            _tag,
+            crate::TYPE_TEXT_MAX_UTF16_CHUNK,
+            crate::DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS,
+        )
     }
 
     pub fn cursor_position() -> Option<(i32, i32)> {

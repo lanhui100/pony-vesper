@@ -370,110 +370,6 @@ pub fn is_watch_command(text: &str) -> bool {
     parse_watch_command(text).is_some()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_shortcuts_markdown_handles_valid_chained_and_malformed_lines() {
-        let mut md = String::from(
-            "# My Voice Shortcuts\n\
-             - \"screenshot\" => key Ctrl+Shift+S\n\
-             * \"focus mode\" => key Win+Down ; scroll down\n\
-             - \"notes\" => open notepad\n\
-             - \"greet\" => type hello world\n\
-             - \"unknown\" => frobnicate something\n",
-        );
-        md.push_str("- \"bad_ctrl\" => type hello");
-        md.push('\x07');
-        md.push_str("world\n");
-
-        let parsed = parse_shortcuts_markdown(&md);
-        assert_eq!(parsed.len(), 4);
-        assert_eq!(parsed[0].trigger, "screenshot");
-        assert_eq!(
-            parsed[0].actions,
-            vec![Action::PressKey {
-                key: "S".into(),
-                modifiers: vec!["Ctrl".into(), "Shift".into()],
-            }]
-        );
-        assert_eq!(parsed[1].trigger, "focus mode");
-        assert_eq!(parsed[1].actions.len(), 2);
-        assert_eq!(parsed[2].trigger, "notes");
-        assert_eq!(
-            parsed[2].actions,
-            vec![Action::OpenApp {
-                app_id: "notepad".into()
-            }]
-        );
-        assert_eq!(parsed[3].trigger, "greet");
-    }
-
-    #[test]
-    fn open_target_rejects_userinfo_query_fragment_and_invalid_ports() {
-        let md = r#"
-- "bad1" => open https://user@evil.example/path
-- "bad2" => open https://?q=1
-- "bad3" => open https://#frag
-- "bad4" => open https://:443
-- "bad5" => open https://example.com:0
-- "ok1" => open https://example.com:8443/docs?x=1#top
-- "ok2" => open http://[::1]:11434/v1
-"#;
-        let parsed = parse_shortcuts_markdown(md);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].trigger, "ok1");
-        assert_eq!(parsed[1].trigger, "ok2");
-    }
-
-    #[test]
-    fn deictic_and_watch_detectors_match_english_and_chinese() {
-        assert!(is_deictic_closeup_query("What is this icon?"));
-        assert!(is_deictic_closeup_query("帮我看看这里是什么"));
-        assert!(!is_deictic_closeup_query("scroll down"));
-
-        assert!(is_watch_command("tell me when this finishes"));
-        assert!(is_watch_command("完成后告诉我"));
-        assert!(!is_watch_command("open calculator"));
-    }
-
-    #[test]
-    fn v021_parse_watch_command_covers_all_four_presets_en_and_zh() {
-        assert_eq!(
-            parse_watch_command("notify me when title contains Build Passed"),
-            Some(ParsedWatchIntent::TitleContains("Build Passed".into()))
-        );
-        assert_eq!(
-            parse_watch_command("标题包含 编译完成 告诉我"),
-            Some(ParsedWatchIntent::TitleContains("编译完成".into()))
-        );
-        assert_eq!(
-            parse_watch_command("tell me when title changes"),
-            Some(ParsedWatchIntent::TitleChanged)
-        );
-        assert_eq!(
-            parse_watch_command("标题变化时提醒我"),
-            Some(ParsedWatchIntent::TitleChanged)
-        );
-        assert_eq!(
-            parse_watch_command("notify me when screen changes"),
-            Some(ParsedWatchIntent::ScreenChanged)
-        );
-        assert_eq!(
-            parse_watch_command("画面变化提醒我"),
-            Some(ParsedWatchIntent::ScreenChanged)
-        );
-        assert_eq!(
-            parse_watch_command("watch this and tell me when it finishes"),
-            Some(ParsedWatchIntent::ScreenStabilized {
-                stable_polls_required: 3
-            })
-        );
-        assert_eq!(parse_watch_command("open firefox"), None);
-    }
-}
-
 /// Say-it-at-any-time `$0` local meta-control commands that adjust assistant behavior
 /// without spending an LLM turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,4 +509,108 @@ pub fn parse_meta_control_command(raw: &str) -> Option<MetaControlCommand> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_shortcuts_markdown_handles_valid_chained_and_malformed_lines() {
+        let mut md = String::from(
+            "# My Voice Shortcuts\n\
+             - \"screenshot\" => key Ctrl+Shift+S\n\
+             * \"focus mode\" => key Win+Down ; scroll down\n\
+             - \"notes\" => open notepad\n\
+             - \"greet\" => type hello world\n\
+             - \"unknown\" => frobnicate something\n",
+        );
+        md.push_str("- \"bad_ctrl\" => type hello");
+        md.push('\x07');
+        md.push_str("world\n");
+
+        let parsed = parse_shortcuts_markdown(&md);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].trigger, "screenshot");
+        assert_eq!(
+            parsed[0].actions,
+            vec![Action::PressKey {
+                key: "S".into(),
+                modifiers: vec!["Ctrl".into(), "Shift".into()],
+            }]
+        );
+        assert_eq!(parsed[1].trigger, "focus mode");
+        assert_eq!(parsed[1].actions.len(), 2);
+        assert_eq!(parsed[2].trigger, "notes");
+        assert_eq!(
+            parsed[2].actions,
+            vec![Action::OpenApp {
+                app_id: "notepad".into()
+            }]
+        );
+        assert_eq!(parsed[3].trigger, "greet");
+    }
+
+    #[test]
+    fn open_target_rejects_userinfo_query_fragment_and_invalid_ports() {
+        let md = r#"
+- "bad1" => open https://user@evil.example/path
+- "bad2" => open https://?q=1
+- "bad3" => open https://#frag
+- "bad4" => open https://:443
+- "bad5" => open https://example.com:0
+- "ok1" => open https://example.com:8443/docs?x=1#top
+- "ok2" => open http://[::1]:11434/v1
+"#;
+        let parsed = parse_shortcuts_markdown(md);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].trigger, "ok1");
+        assert_eq!(parsed[1].trigger, "ok2");
+    }
+
+    #[test]
+    fn deictic_and_watch_detectors_match_english_and_chinese() {
+        assert!(is_deictic_closeup_query("What is this icon?"));
+        assert!(is_deictic_closeup_query("帮我看看这里是什么"));
+        assert!(!is_deictic_closeup_query("scroll down"));
+
+        assert!(is_watch_command("tell me when this finishes"));
+        assert!(is_watch_command("完成后告诉我"));
+        assert!(!is_watch_command("open calculator"));
+    }
+
+    #[test]
+    fn v021_parse_watch_command_covers_all_four_presets_en_and_zh() {
+        assert_eq!(
+            parse_watch_command("notify me when title contains Build Passed"),
+            Some(ParsedWatchIntent::TitleContains("Build Passed".into()))
+        );
+        assert_eq!(
+            parse_watch_command("标题包含 编译完成 告诉我"),
+            Some(ParsedWatchIntent::TitleContains("编译完成".into()))
+        );
+        assert_eq!(
+            parse_watch_command("tell me when title changes"),
+            Some(ParsedWatchIntent::TitleChanged)
+        );
+        assert_eq!(
+            parse_watch_command("标题变化时提醒我"),
+            Some(ParsedWatchIntent::TitleChanged)
+        );
+        assert_eq!(
+            parse_watch_command("notify me when screen changes"),
+            Some(ParsedWatchIntent::ScreenChanged)
+        );
+        assert_eq!(
+            parse_watch_command("画面变化提醒我"),
+            Some(ParsedWatchIntent::ScreenChanged)
+        );
+        assert_eq!(
+            parse_watch_command("watch this and tell me when it finishes"),
+            Some(ParsedWatchIntent::ScreenStabilized {
+                stable_polls_required: 3
+            })
+        );
+        assert_eq!(parse_watch_command("open firefox"), None);
+    }
 }
