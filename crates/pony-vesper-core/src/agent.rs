@@ -15,8 +15,9 @@ use pony_vesper_safety::{
 
 use crate::cost::{CostError, CostGuard, CostSnapshot};
 use crate::llm::{
-    build_multimodal_plan_request, is_zdr_allowed_endpoint, strip_url_query_and_fragment,
-    GuideAnnotation, LlmError, LlmTransport, ProviderConfig, StepHistoryEntry,
+    build_multimodal_plan_request, is_transient_transport_error, is_zdr_allowed_endpoint,
+    strip_url_query_and_fragment, GuideAnnotation, LlmError, LlmTransport, ProviderConfig,
+    ReasoningEffort, StepHistoryEntry,
 };
 use crate::router::{FastPathCommand, FastPathPreview, FastPathRouter, UndoError, UndoStack};
 use crate::state_machine::{transition, AgentEvent, AgentState, TransitionError};
@@ -25,7 +26,13 @@ use crate::vision::{
 };
 
 pub const DEFAULT_MAX_MULTISTEP_TURNS: u8 = 12;
-pub const MAX_MULTISTEP_TURNS: u8 = 20;
+/// Progress-gated upper bound for long multi-step tasks (pauses to ask user to continue once reached).
+pub const MAX_MULTISTEP_TURNS: u8 = 200;
+/// Maximum automatic retries on transient LLM transport errors within a single planning step.
+pub const MAX_TRANSIENT_LLM_RETRIES: u8 = 1;
+/// Maximum consecutive recoverable single-step errors (malformed step or non-security execution failure)
+/// before aborting or pausing the multi-step loop.
+pub const MAX_CONSECUTIVE_STEP_ERRORS: u8 = 2;
 
 /// Live progress events emitted during multi-step Observe -> Plan -> Act -> Verify execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +61,15 @@ pub enum AgentProgressEvent {
         action_kind: &'static str,
     },
     AnnotationsUpdated(Vec<GuideAnnotation>),
+    Retrying {
+        step: usize,
+        reason: String,
+    },
+    ThinkingHarder {
+        step: usize,
+        effort: ReasoningEffort,
+        reason: String,
+    },
     Paused {
         reason: String,
         step: usize,
@@ -187,6 +203,8 @@ struct EngineInner {
     pause_reason: Option<String>,
     undo: UndoStack,
     router: FastPathRouter,
+    reasoning_effort: ReasoningEffort,
+    llm_retry_delay_ms: u64,
 }
 
 pub struct AgentEngine {
@@ -258,6 +276,8 @@ impl AgentEngine {
                 pause_reason: None,
                 undo: UndoStack::new(),
                 router: FastPathRouter::new(),
+                reasoning_effort: ReasoningEffort::Normal,
+                llm_retry_delay_ms: 0,
             }),
         }
     }
@@ -415,6 +435,29 @@ impl AgentEngine {
             .lock()
             .map(|g| g.active_annotations.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the configured baseline reasoning effort tier.
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.inner
+            .lock()
+            .map(|i| i.reasoning_effort)
+            .unwrap_or(ReasoningEffort::Normal)
+    }
+
+    /// Updates the baseline reasoning effort tier (`Low` / `Normal` / `High`).
+    pub fn set_reasoning_effort(&self, effort: ReasoningEffort) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.reasoning_effort = effort;
+        }
+    }
+
+    /// Configures the delay (in milliseconds) before retrying a transient LLM transport failure.
+    /// Clamped to `0..=5_000` ms; retry sleeps are chunked so kill-switch/pause remain responsive.
+    pub fn set_llm_retry_delay_ms(&self, delay_ms: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.llm_retry_delay_ms = delay_ms.min(5_000);
+        }
     }
 
     /// Clears all active screen guide annotations.
@@ -737,6 +780,7 @@ impl AgentEngine {
     {
         let mut last_screen_changed = true;
         let mut consecutive_no_change_steps: u8 = 0;
+        let mut consecutive_step_errors: u8 = 0;
         let mut steps_executed = 0usize;
 
         for step_idx in 0..(max_steps as usize) {
@@ -955,6 +999,18 @@ impl AgentEngine {
                     return Err(e);
                 }
             };
+            let (base_effort, retry_delay_ms) = self
+                .inner
+                .lock()
+                .map(|i| (i.reasoning_effort, i.llm_retry_delay_ms))
+                .unwrap_or((ReasoningEffort::Normal, 0));
+            let is_stuck = consecutive_no_change_steps >= 1 || consecutive_step_errors >= 1;
+            let effective_effort = if is_stuck {
+                base_effort.escalate()
+            } else {
+                base_effort
+            };
+
             let req = match build_multimodal_plan_request(
                 &active_cfg,
                 &active_goal,
@@ -963,12 +1019,25 @@ impl AgentEngine {
                 &step_history,
                 remaining,
             ) {
-                Ok(r) => r,
+                Ok(r) => r.with_reasoning_effort(effective_effort),
                 Err(e) => {
                     let _ = self.cost.cancel(reservation);
                     return Err(CoreError::Llm(e));
                 }
             };
+
+            if is_stuck && effective_effort != base_effort {
+                let reason = if consecutive_step_errors >= 1 {
+                    "Recovering from step error".to_string()
+                } else {
+                    "Screen unchanged; thinking harder".to_string()
+                };
+                on_progress(AgentProgressEvent::ThinkingHarder {
+                    step: step_idx + 1,
+                    effort: effective_effort,
+                    reason,
+                });
+            }
 
             {
                 let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -982,14 +1051,121 @@ impl AgentEngine {
                 }
             }
 
-            // Network I/O runs completely lock-free.
-            let resp = match self.llm_transport.plan(&req) {
+            // Network I/O runs completely lock-free, with a single bounded transient retry
+            // on `LlmError::Transport` (never retrying ZDR/key rejections or after kill-switch).
+            let mut plan_result = self.llm_transport.plan(&req);
+            let mut retry_attempts: u8 = 0;
+            while let Err(LlmError::Transport(ref raw_msg)) = plan_result {
+                if retry_attempts >= MAX_TRANSIENT_LLM_RETRIES
+                    || !is_transient_transport_error(raw_msg)
+                    || self.pause_requested.load(Ordering::SeqCst)
+                    || self.platform.current_generation() != gen_before_plan
+                {
+                    break;
+                }
+                retry_attempts = retry_attempts.saturating_add(1);
+                let safe_reason = self.privacy.redact_text(raw_msg);
+                on_progress(AgentProgressEvent::Retrying {
+                    step: step_idx + 1,
+                    reason: safe_reason,
+                });
+                if retry_delay_ms > 0 {
+                    let mut slept = 0u64;
+                    while slept < retry_delay_ms {
+                        if self.pause_requested.load(Ordering::SeqCst)
+                            || self.platform.current_generation() != gen_before_plan
+                        {
+                            break;
+                        }
+                        let chunk = (retry_delay_ms - slept).min(50);
+                        std::thread::sleep(std::time::Duration::from_millis(chunk));
+                        slept = slept.saturating_add(chunk);
+                    }
+                }
+                if self.pause_requested.load(Ordering::SeqCst)
+                    || self.platform.current_generation() != gen_before_plan
+                {
+                    break;
+                }
+                plan_result = self.llm_transport.plan(&req);
+            }
+
+            let resp = match plan_result {
                 Ok(r) => r,
+                Err(LlmError::MalformedStep(msg))
+                    if max_steps > 1
+                        && consecutive_step_errors < MAX_CONSECUTIVE_STEP_ERRORS
+                        && step_idx + 1 < max_steps as usize =>
+                {
+                    let _ = self.cost.reconcile(reservation, None);
+                    // Honor kill-switch and soft-pause barrier BEFORE resetting state or continuing.
+                    let was_soft_pause = self.pause_requested.swap(false, Ordering::SeqCst);
+                    if was_soft_pause || self.platform.current_generation() != gen_before_plan {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        let is_killed = matches!(inner.state, AgentState::Interrupted);
+                        if was_soft_pause && !is_killed {
+                            let pause_reason = inner
+                                .pause_reason
+                                .take()
+                                .unwrap_or_else(|| "Paused by human input".into());
+                            inner.paused_goal = Some(PausedGoal {
+                                goal: active_goal,
+                                source,
+                                step_history,
+                                remaining_steps: remaining,
+                                last_dhash,
+                                estimated_cost_per_step,
+                                reason: pause_reason.clone(),
+                            });
+                            if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
+                                inner.state = next;
+                            }
+                            drop(inner);
+                            on_progress(AgentProgressEvent::Paused {
+                                reason: pause_reason,
+                                step: step_idx + 1,
+                            });
+                            return self.snapshot(now_utc_secs);
+                        }
+                        if !is_killed {
+                            if let Ok(next) = transition(&inner.state, AgentEvent::GlobalKillSwitch)
+                            {
+                                inner.state = next;
+                            }
+                        }
+                        return Err(CoreError::InterruptedDuringPlanning);
+                    }
+                    consecutive_step_errors = consecutive_step_errors.saturating_add(1);
+                    let safe_msg = self.privacy.redact_text(&msg);
+                    step_history.push(StepHistoryEntry {
+                        step_index: step_idx,
+                        action_summary: "MALFORMED_STEP".to_string(),
+                        outcome: format!(
+                            "malformed_step ({safe_msg}); emit a single valid JSON action object"
+                        ),
+                        screen_changed: false,
+                    });
+                    {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        if matches!(inner.state, AgentState::Interrupted)
+                            || self.platform.current_generation() != gen_before_plan
+                        {
+                            return Err(CoreError::InterruptedDuringPlanning);
+                        }
+                        if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
+                            inner.state = next;
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     let _ = self.cost.reconcile(reservation, None);
                     let safe_err = match e {
                         crate::llm::LlmError::Transport(msg) => {
                             crate::llm::LlmError::Transport(self.privacy.redact_text(&msg))
+                        }
+                        crate::llm::LlmError::MalformedStep(msg) => {
+                            crate::llm::LlmError::MalformedStep(self.privacy.redact_text(&msg))
                         }
                         other => other,
                     };
@@ -1100,6 +1276,7 @@ impl AgentEngine {
                 return self.snapshot(now_utc_secs);
             }
 
+            let mut broke_on_step_error = false;
             for action in actions {
                 // Mid-batch soft-pause or emergency kill-switch check (strict TOCTOU barrier).
                 let mid_pause = self.pause_requested.swap(false, Ordering::SeqCst);
@@ -1144,8 +1321,9 @@ impl AgentEngine {
                     source,
                     now_utc_secs,
                     Some(gen_before_plan),
-                )? {
-                    ExecutionOutcome::Executed { .. } => {
+                ) {
+                    Ok(ExecutionOutcome::Executed { .. }) => {
+                        consecutive_step_errors = 0;
                         steps_executed += 1;
                         on_progress(AgentProgressEvent::ActionExecuted {
                             step: step_idx + 1,
@@ -1158,7 +1336,7 @@ impl AgentEngine {
                             screen_changed: last_screen_changed,
                         });
                     }
-                    ExecutionOutcome::NeedsConfirmation(tok) => {
+                    Ok(ExecutionOutcome::NeedsConfirmation(tok)) => {
                         if max_steps > 1 {
                             if let Ok(mut inner) = self.inner.lock() {
                                 inner.paused_goal = Some(PausedGoal {
@@ -1175,10 +1353,109 @@ impl AgentEngine {
                         on_progress(AgentProgressEvent::NeedsConfirmation(tok));
                         return self.snapshot(now_utc_secs);
                     }
+                    Err(CoreError::Platform(
+                        ref pe @ (PlatformError::Io(_) | PlatformError::OverlayUnavailable(_)),
+                    )) if max_steps > 1
+                        && consecutive_step_errors < MAX_CONSECUTIVE_STEP_ERRORS
+                        && step_idx + 1 < max_steps as usize =>
+                    {
+                        if self.pause_requested.load(Ordering::SeqCst)
+                            || self.platform.current_generation() != gen_before_plan
+                        {
+                            return Err(CoreError::Platform(
+                                PlatformError::InterruptedStaleGeneration {
+                                    expected: gen_before_plan,
+                                    current: self.platform.current_generation(),
+                                },
+                            ));
+                        }
+                        consecutive_step_errors = consecutive_step_errors.saturating_add(1);
+                        let safe_err = self.privacy.redact_text(&pe.to_string());
+                        step_history.push(StepHistoryEntry {
+                            step_index: step_idx,
+                            action_summary: kind_name.to_string(),
+                            outcome: format!(
+                                "step_error ({safe_err}); adjust target or arguments and retry"
+                            ),
+                            screen_changed: false,
+                        });
+                        // Reset Failed -> Idle (only if not Interrupted) so subsequent StartPlanning
+                        // or HumanPause transitions remain legal.
+                        {
+                            let mut inner =
+                                self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                            if matches!(inner.state, AgentState::Interrupted)
+                                || self.platform.current_generation() != gen_before_plan
+                            {
+                                return Err(CoreError::Platform(
+                                    PlatformError::InterruptedStaleGeneration {
+                                        expected: gen_before_plan,
+                                        current: self.platform.current_generation(),
+                                    },
+                                ));
+                            }
+                            if let Ok(next) = transition(&inner.state, AgentEvent::ResetToIdle) {
+                                inner.state = next;
+                            }
+                        }
+                        broke_on_step_error = true;
+                        // Break out of this batch so the next turn re-observes and replans.
+                        break;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
 
-            if resp.done || step_idx + 1 >= max_steps as usize {
+            if broke_on_step_error {
+                continue;
+            }
+
+            if resp.done {
+                on_progress(AgentProgressEvent::Completed {
+                    reply: safe_reply,
+                    steps_executed,
+                });
+                return self.snapshot(now_utc_secs);
+            }
+
+            if step_idx + 1 >= max_steps as usize {
+                // For long tasks (>= 20 steps) that are still making progress, pause cleanly
+                // with a resumable `PausedGoal` so the user can choose to continue.
+                if max_steps >= 20 {
+                    let pause_reason = format!(
+                        "Reached {max_steps} steps — say continue or click Resume to keep going"
+                    );
+                    let paused_ok = {
+                        let mut inner = self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                        if matches!(inner.state, AgentState::Interrupted)
+                            || self.platform.current_generation() != gen_before_plan
+                        {
+                            false
+                        } else if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
+                            inner.state = next;
+                            inner.last_reply = pause_reason.clone();
+                            inner.paused_goal = Some(PausedGoal {
+                                goal: active_goal,
+                                source,
+                                step_history,
+                                remaining_steps: max_steps,
+                                last_dhash,
+                                estimated_cost_per_step,
+                                reason: pause_reason.clone(),
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if paused_ok {
+                        on_progress(AgentProgressEvent::Paused {
+                            reason: pause_reason,
+                            step: step_idx + 1,
+                        });
+                    }
+                    return self.snapshot(now_utc_secs);
+                }
                 on_progress(AgentProgressEvent::Completed {
                     reply: safe_reply,
                     steps_executed,

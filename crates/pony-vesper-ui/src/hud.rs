@@ -187,6 +187,8 @@ pub struct HudViewModel {
     pub step_status: String,
     pub has_paused_goal: bool,
     pub is_running_goal: bool,
+    /// True while the agent has automatically escalated reasoning effort ("Thinking harder").
+    pub thinking_harder: bool,
     pub active_annotations: Vec<GuideAnnotation>,
     pub panel_mode: HudPanelMode,
     pub dock_position: DockPosition,
@@ -245,6 +247,7 @@ pub struct UiController {
     overlay_canvas: OverlayCanvasModel,
     voice_status_redacted: String,
     step_status: String,
+    thinking_harder: bool,
     settings_open: bool,
     panel_mode: HudPanelMode,
     dock_position: DockPosition,
@@ -288,6 +291,7 @@ impl UiController {
             overlay_canvas: OverlayCanvasModel::new(),
             voice_status_redacted: "Voice Idle".into(),
             step_status: String::new(),
+            thinking_harder: false,
             settings_open: false,
             panel_mode: HudPanelMode::CollapsedPill,
             dock_position: DockPosition::TopCenter,
@@ -530,6 +534,7 @@ impl UiController {
                 max_steps,
                 window_title,
             } => {
+                self.thinking_harder = false;
                 let safe_title = self.redact_text(window_title);
                 self.step_status = if safe_title.is_empty() {
                     format!("Step {step}/{max_steps}: observing screen...")
@@ -563,17 +568,27 @@ impl UiController {
                 self.step_status = format!("Showing {} screen annotation(s)", anns.len());
                 self.sync_annotations_to_ink(anns);
             }
+            AgentProgressEvent::Retrying { step, .. } => {
+                self.step_status = format!("Step {step}: retrying model...");
+            }
+            AgentProgressEvent::ThinkingHarder { .. } => {
+                self.thinking_harder = true;
+                self.step_status = "Thinking harder...".to_string();
+            }
             AgentProgressEvent::Paused { reason, step } => {
+                self.thinking_harder = false;
                 let safe_reason = self.redact_text(reason);
                 self.step_status = format!("Paused at step {step}: {safe_reason}");
             }
             AgentProgressEvent::NeedsConfirmation(_) => {
+                self.thinking_harder = false;
                 self.step_status = "Waiting for confirmation...".to_string();
                 if self.panel_mode == HudPanelMode::CollapsedPill {
                     self.panel_mode = HudPanelMode::ExpandedDrawer;
                 }
             }
             AgentProgressEvent::Completed { steps_executed, .. } => {
+                self.thinking_harder = false;
                 self.step_status = if *steps_executed > 0 {
                     format!("Done ({steps_executed} action(s))")
                 } else {
@@ -581,6 +596,7 @@ impl UiController {
                 };
             }
             AgentProgressEvent::Failed { reason } => {
+                self.thinking_harder = false;
                 let safe_reason = self.redact_text(reason);
                 self.step_status = format!("Failed: {safe_reason}");
             }
@@ -632,6 +648,7 @@ impl UiController {
                 to_speak
             }
             Err(err) => {
+                self.thinking_harder = false;
                 let msg = self.engine.privacy_shield().redact_text(&err.to_string());
                 self.step_status = format!("Error: {msg}");
                 self.report_error("pony-vesper-core", &msg);
@@ -889,6 +906,7 @@ impl UiController {
             HudCommand::GlobalInterrupt => {
                 self.run_epoch.fetch_add(1, Ordering::AcqRel);
                 self.engine.global_kill_switch();
+                self.thinking_harder = false;
                 self.tts.stop();
                 self.overlay_canvas.clear();
                 self.demo_annotations.clear();
@@ -1219,6 +1237,7 @@ impl UiController {
             step_status: self.step_status.clone(),
             has_paused_goal: self.engine.has_paused_goal(),
             is_running_goal: self.engine.is_running_goal(),
+            thinking_harder: self.thinking_harder,
             active_annotations: {
                 let mut anns = self.engine.active_annotations();
                 anns.extend(self.demo_annotations.iter().cloned());

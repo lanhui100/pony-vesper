@@ -15,20 +15,23 @@ pub(crate) mod watch;
 
 pub use agent::{
     AgentEngine, AgentProgressEvent, CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
-    DEFAULT_MAX_MULTISTEP_TURNS, MAX_MULTISTEP_TURNS,
+    DEFAULT_MAX_MULTISTEP_TURNS, MAX_CONSECUTIVE_STEP_ERRORS, MAX_MULTISTEP_TURNS,
+    MAX_TRANSIENT_LLM_RETRIES,
 };
 pub use cost::{CostError, CostGuard, CostReservation, CostSnapshot};
 pub use http_transport::{
     encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
+    parse_structured_plan_response_strict,
     post_json_with_transient_retry, validate_http_response, HttpLlmTransport, HttpTransportConfig,
     RawHttpExecutor, WireHttpRequest, WireHttpResponse,
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
 pub use llm::{
     allows_empty_api_key, build_multimodal_plan_request, build_plan_request, is_loopback_endpoint,
-    is_zdr_allowed_endpoint, is_zdr_verified_endpoint, truncate_utf8_safe, AnnotationKind,
+    is_transient_transport_error, is_zdr_allowed_endpoint, is_zdr_verified_endpoint, truncate_utf8_safe, AnnotationKind,
     GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse, LlmProviderKind, LlmTransport,
-    MockLlmTransport, ProviderConfig, StepHistoryEntry, ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN,
+    MockLlmTransport, ProviderConfig, ReasoningEffort, StepHistoryEntry, ZdrRoutingPolicy,
+    MAX_ANNOTATIONS_PER_TURN,
     MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
 };
 pub use router::{
@@ -896,5 +899,272 @@ mod tests {
         assert_eq!(resp.assistant_reply, "Click button");
         assert!(!resp.done);
         assert_eq!(resp.proposed_actions.len(), 1);
+    }
+
+    #[test]
+    fn v022_item1_transient_retry_malformed_step_recovery_and_thinking_harder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RetryAndRecoverTransport {
+            calls: AtomicUsize,
+            efforts: std::sync::Mutex<Vec<ReasoningEffort>>,
+        }
+        impl LlmTransport for RetryAndRecoverTransport {
+            fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                self.efforts.lock().unwrap().push(req.reasoning_effort);
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(LlmError::Transport("upstream 504 timeout".into())),
+                    1 => Err(LlmError::MalformedStep(
+                        "invalid action JSON sk-ant-secret999999".into(),
+                    )),
+                    _ => {
+                        assert!(
+                            req.untrusted_ui_context.contains("MALFORMED_STEP"),
+                            "expected malformed step feedback in step history"
+                        );
+                        assert!(
+                            !req.untrusted_ui_context.contains("sk-ant-secret999999"),
+                            "malformed step feedback must be redacted"
+                        );
+                        Ok(LlmPlanResponse {
+                            proposed_actions: vec![Action::Scroll {
+                                delta_x: 0,
+                                delta_y: -2,
+                            }],
+                            done: true,
+                            assistant_reply: "Recovered cleanly".into(),
+                            actual_cost_micros: Some(50),
+                            ..Default::default()
+                        })
+                    }
+                }
+            }
+        }
+
+        let transport = Arc::new(RetryAndRecoverTransport {
+            calls: AtomicUsize::new(0),
+            efforts: std::sync::Mutex::new(Vec::new()),
+        });
+        let driver = Arc::new(MockPlatformDriver::new());
+        let cost = Arc::new(CostGuard::new(50_000, 1000, None).unwrap());
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-item1", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver,
+            cost.clone(),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            transport.clone(),
+        );
+        assert_eq!(MAX_MULTISTEP_TURNS, 200);
+
+        let mut saw_retry = false;
+        let mut saw_thinking_harder = false;
+        let snap = engine
+            .run_multistep_goal(
+                "complete workflow",
+                TriggerSource::TextUi,
+                1000,
+                5,
+                200,
+                |ev| match ev {
+                    AgentProgressEvent::Retrying { step: 1, .. } => saw_retry = true,
+                    AgentProgressEvent::ThinkingHarder {
+                        step: 2,
+                        effort: ReasoningEffort::High,
+                        ..
+                    } => saw_thinking_harder = true,
+                    _ => {}
+                },
+            )
+            .expect("should recover via retry + malformed-step replan");
+
+        assert!(saw_retry, "must emit Retrying event");
+        assert!(saw_thinking_harder, "must emit ThinkingHarder on step 2");
+        assert_eq!(snap.last_reply, "Recovered cleanly");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+        let efforts = transport.efforts.lock().unwrap().clone();
+        assert_eq!(
+            efforts,
+            vec![
+                ReasoningEffort::Normal,
+                ReasoningEffort::Normal,
+                ReasoningEffort::High
+            ]
+        );
+        // Step 1 malformed step settled conservatively (200) + step 2 actual (50) = 250
+        assert_eq!(cost.snapshot(1000).unwrap().spent_micros, 250);
+    }
+
+    #[test]
+    fn v022_item1_long_task_pauses_at_step_limit_and_zdr_never_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ZdrRejectTransport {
+            calls: AtomicUsize,
+        }
+        impl LlmTransport for ZdrRejectTransport {
+            fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(LlmError::ZdrEndpointRejected {
+                    endpoint: "https://evil.example.com".into(),
+                })
+            }
+        }
+        let zdr_t = Arc::new(ZdrRejectTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-zdr-no-retry", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            Arc::new(MockPlatformDriver::new()),
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            zdr_t.clone(),
+        );
+        let err = engine.run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {});
+        assert!(matches!(
+            err,
+            Err(CoreError::Llm(LlmError::ZdrEndpointRejected { .. }))
+        ));
+        assert_eq!(zdr_t.calls.load(Ordering::SeqCst), 1);
+
+        struct AlwaysProgressTransport {
+            driver: Arc<MockPlatformDriver>,
+            step: AtomicUsize,
+        }
+        impl LlmTransport for AlwaysProgressTransport {
+            fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                // Alternate horizontal gradient polarity each step so dHash sees large Hamming distance.
+                let mut rgba = vec![0u8; 64 * 64 * 4];
+                for y in 0..64usize {
+                    for x in 0..64usize {
+                        let v = if n.is_multiple_of(2) {
+                            (x * 4) as u8
+                        } else {
+                            255u8.saturating_sub((x * 4) as u8)
+                        };
+                        let idx = (y * 64 + x) * 4;
+                        rgba[idx] = v;
+                        rgba[idx + 1] = v;
+                        rgba[idx + 2] = v;
+                        rgba[idx + 3] = 255;
+                    }
+                }
+                self.driver.set_raw_screenshot(pony_vesper_safety::ScreenshotBuffer {
+                    width: 64,
+                    height: 64,
+                    rgba,
+                    sensitive_regions: vec![],
+                });
+                Ok(LlmPlanResponse {
+                    proposed_actions: vec![Action::Scroll {
+                        delta_x: 0,
+                        delta_y: -1,
+                    }],
+                    done: false,
+                    assistant_reply: "Next".into(),
+                    actual_cost_micros: Some(1),
+                    ..Default::default()
+                })
+            }
+        }
+        let driver = Arc::new(MockPlatformDriver::new());
+        let long_engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-long", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            driver.clone(),
+            Arc::new(CostGuard::new(100_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            Arc::new(AlwaysProgressTransport {
+                driver,
+                step: AtomicUsize::new(0),
+            }),
+        );
+        let snap = long_engine
+            .run_multistep_goal("long task", TriggerSource::TextUi, 1000, 20, 10, |_| {})
+            .expect("long task pauses cleanly");
+        assert_eq!(snap.state, AgentState::Paused);
+        assert!(long_engine.has_paused_goal());
+        assert!(snap.last_reply.contains("Reached 20 steps"));
+    }
+
+    #[test]
+    fn v022_item1_audit_regressions_wire_effort_strict_parse_kill_switch_and_non_transient() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) ReasoningEffort propagates on the wire while keeping system_prompt static
+        let cfg = test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions");
+        let req_normal = build_plan_request(&cfg, "click ok", None).expect("normal");
+        let req_high = build_plan_request(&cfg, "click ok", None)
+            .expect("high")
+            .with_reasoning_effort(ReasoningEffort::High);
+        let wire_normal = encode_wire_request(&cfg, &req_normal).expect("wire normal");
+        let wire_high = encode_wire_request(&cfg, &req_high).expect("wire high");
+        assert_eq!(req_normal.system_prompt, req_high.system_prompt);
+        assert!(!wire_normal.body_json.contains("[REASONING_EFFORT:"));
+        assert!(wire_high.body_json.contains("[REASONING_EFFORT: high]"));
+
+        // 2) parse_structured_plan_response_strict returns Err(MalformedStep) on invalid action JSON
+        let shield = PrivacyShield::default();
+        let bad = parse_structured_plan_response_strict(
+            r#"{"reply":"clicking","done":false,"actions":[{"type":"unknown_bogus"}]}"#,
+            None,
+            &shield,
+        );
+        assert!(matches!(bad, Err(LlmError::MalformedStep(_))));
+
+        // 3) Non-transient transport errors (401, ZDR redirect) MUST NOT retry
+        assert!(!is_transient_transport_error("HTTP 401 unauthorized"));
+        assert!(!is_transient_transport_error("HTTP redirect (302) blocked by ZDR"));
+        assert!(is_transient_transport_error("upstream 504 gateway timeout"));
+
+        struct PermanentFailTransport {
+            calls: AtomicUsize,
+        }
+        impl LlmTransport for PermanentFailTransport {
+            fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(LlmError::Transport("HTTP 401 unauthorized".into()))
+            }
+        }
+        let perm_t = Arc::new(PermanentFailTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-perm", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            Arc::new(MockPlatformDriver::new()),
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            cfg.clone(),
+            perm_t.clone(),
+        );
+        assert!(engine
+            .run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {})
+            .is_err());
+        assert_eq!(perm_t.calls.load(Ordering::SeqCst), 1);
+
+        // 4) MalformedStep MUST NOT wipe AgentState::Interrupted when kill-switch fires in-flight
+        struct KillOnMalformedTransport {
+            driver: Arc<MockPlatformDriver>,
+        }
+        impl LlmTransport for KillOnMalformedTransport {
+            fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
+                let _ = self.driver.handle_observed_input(pony_vesper_platform::ObservedInputEvent::DoubleEscape { tag: None });
+                Err(LlmError::MalformedStep("bad json".into()))
+            }
+        }
+        let drv = Arc::new(MockPlatformDriver::new());
+        let kill_engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-kill-mal", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            drv.clone(),
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            cfg,
+            Arc::new(KillOnMalformedTransport { driver: drv }),
+        );
+        let res = kill_engine.run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {});
+        assert!(matches!(res, Err(CoreError::InterruptedDuringPlanning)));
+        assert_eq!(kill_engine.snapshot(1000).unwrap().state, AgentState::Interrupted);
     }
 }

@@ -17,7 +17,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::llm::{
     allows_empty_api_key, is_loopback_endpoint, is_zdr_allowed_endpoint,
     strip_url_query_and_fragment, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest,
-    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig, MAX_ANNOTATIONS_PER_TURN,
+    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig, ReasoningEffort, MAX_ANNOTATIONS_PER_TURN,
     MAX_BATCH_ACTIONS,
 };
 use crate::vision::EncodedVisionFrame;
@@ -116,11 +116,17 @@ pub fn encode_wire_request(
         ));
     }
 
-    let user_content = if req.untrusted_ui_context.is_empty() {
+    let mut user_content = if req.untrusted_ui_context.is_empty() {
         req.user_goal.clone()
     } else {
         format!("{}\n\n{}", req.user_goal, req.untrusted_ui_context)
     };
+    if req.reasoning_effort != ReasoningEffort::Normal {
+        user_content.push_str(&format!(
+            "\n[REASONING_EFFORT: {}]",
+            req.reasoning_effort.as_str()
+        ));
+    }
 
     let mut headers = vec![(
         "Content-Type".into(),
@@ -664,23 +670,65 @@ pub fn parse_structured_plan_response(
     }
 }
 
+/// Strict variant of `parse_structured_plan_response` used by `HttpLlmTransport::plan`.
+/// Returns `Err(LlmError::MalformedStep)` when the model attempted to emit a JSON action plan
+/// (or non-empty `actions` array) that could not be parsed into valid actions, allowing
+/// `AgentEngine` to feed the error back for bounded self-correction.
+pub fn parse_structured_plan_response_strict(
+    raw_reply: &str,
+    vision: Option<&EncodedVisionFrame>,
+    privacy: &PrivacyShield,
+) -> Result<LlmPlanResponse, LlmError> {
+    let mut chosen_obj = None;
+    for candidate in extract_json_object_candidates(raw_reply) {
+        if let Ok(JsonValue::Object(obj)) = parse_json(candidate) {
+            if is_plan_like_object(&obj) {
+                chosen_obj = Some(obj);
+                break;
+            }
+        }
+    }
+    if let Some(obj) = chosen_obj {
+        let raw_action_count = obj
+            .get("actions")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.len())
+            .unwrap_or_else(|| usize::from(obj.get("action").is_some_and(|v| v.as_object().is_some())));
+        let parsed = parse_structured_plan_response(raw_reply, vision, privacy);
+        if raw_action_count > 0 && parsed.proposed_actions.is_empty() {
+            return Err(LlmError::MalformedStep(
+                "model emitted actions array with zero valid action objects".into(),
+            ));
+        }
+        return Ok(parsed);
+    }
+
+    let trimmed = raw_reply.trim();
+    if (trimmed.contains("{\"") || trimmed.contains("\"actions\"") || trimmed.contains("\"action\""))
+        && (trimmed.contains('{') || trimmed.contains("```json"))
+    {
+        return Err(LlmError::MalformedStep(
+            "model emitted malformed JSON plan object".into(),
+        ));
+    }
+
+    Ok(parse_structured_plan_response(raw_reply, vision, privacy))
+}
+
 impl<E: RawHttpExecutor> LlmTransport for HttpLlmTransport<E> {
     fn plan(&self, req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
         let wire = encode_wire_request(&self.provider, req)?;
+        // Pass max_retries = 0 here so AgentEngine owns the single kill-switch-aware retry policy.
         let resp = post_json_with_transient_retry(
             &self.executor,
             &wire,
             &self.http_cfg,
             &self.privacy,
-            2,
+            0,
         )?;
         validate_http_response(&resp, self.http_cfg.max_response_bytes)?;
         let reply = parse_assistant_reply_text(&resp.body)?;
-        Ok(parse_structured_plan_response(
-            &reply,
-            req.vision_frame.as_ref(),
-            &self.privacy,
-        ))
+        parse_structured_plan_response_strict(&reply, req.vision_frame.as_ref(), &self.privacy)
     }
 }
 

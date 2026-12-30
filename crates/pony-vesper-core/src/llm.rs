@@ -15,6 +15,40 @@ pub const MAX_BATCH_ACTIONS: usize = 4;
 pub const MAX_ANNOTATIONS_PER_TURN: usize = 12;
 pub const MAX_STEP_HISTORY_ENTRIES: usize = 10;
 
+/// Reasoning effort tier for planning requests (supports user adjustment and
+/// automatic "Thinking harder" escalation when the agent is stuck or recovering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningEffort {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn escalate(self) -> Self {
+        match self {
+            Self::Low => Self::Normal,
+            Self::Normal | Self::High => Self::High,
+        }
+    }
+
+    pub fn lower(self) -> Self {
+        match self {
+            Self::High => Self::Normal,
+            Self::Normal | Self::Low => Self::Low,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProviderKind {
     Anthropic,
@@ -85,6 +119,14 @@ pub struct LlmPlanRequest {
     pub prompt_caching: bool,
     pub zdr_policy: Option<ZdrRoutingPolicy>,
     pub max_tokens: u32,
+    pub reasoning_effort: ReasoningEffort,
+}
+
+impl LlmPlanRequest {
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -114,6 +156,9 @@ pub enum LlmError {
     ZdrEndpointRejected { endpoint: String },
     EmptyApiKey,
     Transport(String),
+    /// A single proposed step or response payload was malformed/unparseable;
+    /// multi-step loops can feed this back to the model to self-correct.
+    MalformedStep(String),
 }
 
 impl fmt::Display for LlmError {
@@ -124,11 +169,58 @@ impl fmt::Display for LlmError {
             }
             Self::EmptyApiKey => write!(f, "API key must not be empty"),
             Self::Transport(msg) => write!(f, "llm transport error: {msg}"),
+            Self::MalformedStep(msg) => write!(f, "malformed step: {msg}"),
         }
     }
 }
 
 impl std::error::Error for LlmError {}
+
+/// Returns true only for retryable transient transport errors (timeouts, 429/5xx, connection reset).
+/// Explicitly returns false for policy/auth/client errors (ZDR redirect, plaintext http, 400/401/403/404, size cap).
+pub fn is_transient_transport_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    for permanent in [
+        "redirect",
+        "zdr",
+        "plaintext",
+        "400",
+        "401",
+        "403",
+        "404",
+        "unauthorized",
+        "forbidden",
+        "cap",
+        "exceeds",
+        "invalid",
+        "not valid utf-8",
+        "poisoned",
+    ] {
+        if lower.contains(permanent) {
+            return false;
+        }
+    }
+    for transient in [
+        "timeout",
+        "timed out",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "connection reset",
+        "temporarily unavailable",
+        "broken pipe",
+        "eof",
+        "network",
+        "unreachable",
+    ] {
+        if lower.contains(transient) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Strips query (`?`) and fragment (`#`) from a URL before including it in error messages,
 /// preventing accidental token/key leakage from query parameters.
@@ -252,6 +344,7 @@ pub fn build_multimodal_plan_request(
         prompt_caching: cfg.prompt_caching,
         zdr_policy,
         max_tokens: cfg.max_tokens,
+        reasoning_effort: ReasoningEffort::Normal,
     })
 }
 
