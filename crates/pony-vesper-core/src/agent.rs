@@ -28,6 +28,8 @@ use crate::vision::{
 pub const DEFAULT_MAX_MULTISTEP_TURNS: u8 = 12;
 /// Progress-gated upper bound for long multi-step tasks (pauses to ask user to continue once reached).
 pub const MAX_MULTISTEP_TURNS: u8 = 200;
+/// Hard cap on utterance-only remembered facts stored in memory.
+pub const MAX_META_NOTES: usize = 32;
 /// Maximum automatic retries on transient LLM transport errors within a single planning step.
 pub const MAX_TRANSIENT_LLM_RETRIES: u8 = 1;
 /// Maximum consecutive recoverable single-step errors (malformed step or non-security execution failure)
@@ -269,6 +271,7 @@ struct EngineInner {
     undo: UndoStack,
     router: FastPathRouter,
     reasoning_effort: ReasoningEffort,
+    meta_notes: Vec<String>,
     llm_retry_delay_ms: u64,
 }
 
@@ -342,6 +345,7 @@ impl AgentEngine {
                 undo: UndoStack::new(),
                 router: FastPathRouter::new(),
                 reasoning_effort: ReasoningEffort::Normal,
+                meta_notes: Vec::new(),
                 llm_retry_delay_ms: 0,
             }),
         }
@@ -515,6 +519,53 @@ impl AgentEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.reasoning_effort = effort;
         }
+    }
+
+    /// Stores an explicit user-spoken fact (redacted via `PrivacyShield`, bounded to `MAX_META_NOTES`).
+    pub fn remember_meta_note(&self, raw_fact: &str) -> bool {
+        let cleaned = self.privacy.redact_text(raw_fact).trim().to_string();
+        if cleaned.is_empty() || cleaned.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let lower = cleaned.to_ascii_lowercase();
+        if inner
+            .meta_notes
+            .iter()
+            .any(|n| n.to_ascii_lowercase() == lower)
+        {
+            return true;
+        }
+        if inner.meta_notes.len() >= MAX_META_NOTES {
+            inner.meta_notes.remove(0);
+        }
+        inner.meta_notes.push(cleaned);
+        true
+    }
+
+    /// Removes remembered facts matching `query` (case-insensitive substring), returning count removed.
+    pub fn forget_meta_note(&self, query: &str) -> usize {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return 0;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let before = inner.meta_notes.len();
+        inner
+            .meta_notes
+            .retain(|n| !n.to_ascii_lowercase().contains(&needle));
+        before.saturating_sub(inner.meta_notes.len())
+    }
+
+    pub fn meta_notes(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|i| i.meta_notes.clone())
+            .unwrap_or_default()
     }
 
     /// Configures the delay (in milliseconds) before retrying a transient LLM transport failure.

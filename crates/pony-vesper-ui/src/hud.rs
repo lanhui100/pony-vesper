@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use pony_vesper_core::{
     AgentEngine, AgentProgressEvent, AgentState, AnnotationKind, CoreError, GuideAnnotation,
-    HudSnapshot, LlmProviderKind,
+    parse_meta_control_command, HudSnapshot, LlmProviderKind, MetaControlCommand,
+    ReasoningEffort,
 };
 use pony_vesper_platform::{
     GlobalHotkeyEvent, InkCommand, InkOverlayExt, InkShapeKind, NoopInkOverlay, OverlayWindowExt,
@@ -187,6 +188,10 @@ pub struct HudViewModel {
     /// Whole-bar semantic color tone (`Neutral` / `Amber` / `Red`).
     pub bar_tone: HudBarTone,
     pub voice_muted: bool,
+    /// Whether spoken TTS replies are muted (`"stop talking back"`).
+    pub tts_muted: bool,
+    /// Active default reasoning effort label (`"Low"`, `"Normal"`, or `"High"`).
+    pub reasoning_effort_label: &'static str,
     pub voice_status_redacted: String,
     pub settings_open: bool,
     pub partial_preview_redacted: Option<String>,
@@ -276,6 +281,7 @@ pub struct UiController {
     overlay_canvas: OverlayCanvasModel,
     guide_session: GuideSession,
     last_error_active: bool,
+    tts_muted: bool,
     voice_status_redacted: String,
     step_status: String,
     thinking_harder: bool,
@@ -322,6 +328,7 @@ impl UiController {
             overlay_canvas: OverlayCanvasModel::new(),
             guide_session: GuideSession::new(),
             last_error_active: false,
+            tts_muted: false,
             voice_status_redacted: "Voice Idle".into(),
             step_status: String::new(),
             thinking_harder: false,
@@ -385,8 +392,68 @@ impl UiController {
         }
     }
 
-    /// Handles `$0` local guide/drawing voice commands before invoking the LLM.
-    fn try_handle_local_guide_command(&mut self, text: &str, now_utc_secs: u64) -> Option<Result<HudViewModel, UiError>> {
+    pub fn is_tts_muted(&self) -> bool {
+        self.tts_muted
+    }
+
+    pub fn set_tts_muted(&mut self, muted: bool) {
+        self.tts_muted = muted;
+        if muted {
+            self.tts.stop();
+        }
+    }
+
+    /// Handles `$0` local say-it-at-any-time meta-controls (`stop talking back`,
+    /// `lower your effort`, `remember that ...`, `forget ...`) and guide/drawing commands
+    /// before invoking the LLM.
+    pub fn try_handle_local_voice_or_meta(
+        &mut self,
+        text: &str,
+        now_utc_secs: u64,
+    ) -> Option<Result<HudViewModel, UiError>> {
+        if let Some(meta) = parse_meta_control_command(text) {
+            self.last_error_active = false;
+            self.push_chat(ChatRole::User, text.trim());
+            let reply = match meta {
+                MetaControlCommand::SetTtsMuted(muted) => {
+                    self.set_tts_muted(muted);
+                    if muted {
+                        "Voice replies muted ($0).".to_string()
+                    } else {
+                        "Voice replies unmuted ($0).".to_string()
+                    }
+                }
+                MetaControlCommand::SetReasoningEffort(effort) => {
+                    self.engine.set_reasoning_effort(effort);
+                    let label = match effort {
+                        ReasoningEffort::Low => "Low",
+                        ReasoningEffort::Normal => "Normal",
+                        ReasoningEffort::High => "High",
+                    };
+                    format!("Reasoning effort set to {label} ($0).")
+                }
+                MetaControlCommand::RememberFact(fact) => {
+                    if self.engine.remember_meta_note(&fact) {
+                        let safe = self.redact_text(&fact);
+                        format!("Remembered ($0): {safe}")
+                    } else {
+                        "Could not save empty or invalid memory note.".to_string()
+                    }
+                }
+                MetaControlCommand::ForgetFact(query) => {
+                    let removed = self.engine.forget_meta_note(&query);
+                    if removed > 0 {
+                        format!("Forgot {removed} matching memory item(s) ($0).")
+                    } else {
+                        "No matching memory item found to forget ($0).".to_string()
+                    }
+                }
+            };
+            self.step_status = reply.clone();
+            self.push_chat(ChatRole::System, &reply);
+            return Some(self.refresh(now_utc_secs));
+        }
+
         match parse_guide_voice_command(text)? {
             GuideVoiceCommand::ClearDrawings => {
                 Some(self.handle_command(HudCommand::ClearAnnotations, now_utc_secs))
@@ -438,6 +505,10 @@ impl UiController {
     /// Takes any pending redacted `WatchEye` completion message to be spoken via TTS
     /// *outside* the `UiController` mutex lock.
     pub fn take_pending_watch_tts(&mut self) -> Option<String> {
+        if self.tts_muted {
+            self.pending_watch_tts = None;
+            return None;
+        }
         self.pending_watch_tts.take()
     }
 
@@ -550,7 +621,7 @@ impl UiController {
         self.heard_line_redacted.clear();
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
-                if self.try_handle_local_guide_command(&command, now_utc_secs).is_some() {
+                if self.try_handle_local_voice_or_meta(&command, now_utc_secs).is_some() {
                     return None;
                 }
                 self.last_error_active = false;
@@ -732,7 +803,7 @@ impl UiController {
                 {
                     self.panel_mode = HudPanelMode::ExpandedDrawer;
                 }
-                let to_speak = if speak_reply && !snap.last_reply.is_empty() {
+                let to_speak = if speak_reply && !self.tts_muted && !snap.last_reply.is_empty() {
                     Some(self.engine.privacy_shield().redact_text(&snap.last_reply))
                 } else {
                     None
@@ -760,7 +831,7 @@ impl UiController {
     ) -> Result<HudViewModel, UiError> {
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
-                if let Some(res) = self.try_handle_local_guide_command(&command, now_utc_secs) {
+                if let Some(res) = self.try_handle_local_voice_or_meta(&command, now_utc_secs) {
                     return res;
                 }
                 self.last_error_active = false;
@@ -776,12 +847,14 @@ impl UiController {
                             let safe_reply =
                                 self.engine.privacy_shield().redact_text(&snap.last_reply);
                             self.push_chat(ChatRole::Assistant, &safe_reply);
-                            if let Err(err) = self.tts.speak(&safe_reply) {
-                                self.diagnostics.emit(
-                                    DiagLevel::Warn,
-                                    "pony-vesper-ui",
-                                    &format!("TTS speak failed: {err}"),
-                                );
+                            if !self.tts_muted {
+                                if let Err(err) = self.tts.speak(&safe_reply) {
+                                    self.diagnostics.emit(
+                                        DiagLevel::Warn,
+                                        "pony-vesper-ui",
+                                        &format!("TTS speak failed: {err}"),
+                                    );
+                                }
                             }
                         }
                         self.sync_tray_and_overlay(&snap);
@@ -965,7 +1038,7 @@ impl UiController {
                 if trimmed.is_empty() {
                     return Err(UiError::EmptyInput);
                 }
-                if let Some(res) = self.try_handle_local_guide_command(trimmed, now_utc_secs) {
+                if let Some(res) = self.try_handle_local_voice_or_meta(trimmed, now_utc_secs) {
                     return res;
                 }
                 self.last_error_active = false;
@@ -1415,6 +1488,12 @@ impl UiController {
             state_label,
             bar_tone,
             voice_muted: self.voice.state() == VoiceState::Muted,
+            tts_muted: self.tts_muted,
+            reasoning_effort_label: match self.engine.reasoning_effort() {
+                ReasoningEffort::Low => "Low",
+                ReasoningEffort::Normal => "Normal",
+                ReasoningEffort::High => "High",
+            },
             voice_status_redacted: self.voice_status_redacted.clone(),
             settings_open: self.settings_open,
             partial_preview_redacted,

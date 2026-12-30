@@ -1364,4 +1364,70 @@ mod tests {
         assert!(ctrl.overlay_canvas().annotations().is_empty());
         assert_eq!(cleared.step_status, "Drawings cleared");
     }
+
+    #[test]
+    fn v022_item4_ui_meta_controls_mute_tts_effort_and_memory() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item2-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine.clone(),
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+        let vm_mute = ctrl
+            .handle_command(HudCommand::SubmitText("stop talking back".into()), 10)
+            .unwrap_or_else(|e| panic!("mute meta failed: {e}"));
+        assert!(vm_mute.tts_muted);
+        assert!(ctrl.is_tts_muted());
+
+        let vm_low = ctrl
+            .handle_command(HudCommand::SubmitText("lower your effort".into()), 11)
+            .unwrap_or_else(|e| panic!("effort meta failed: {e}"));
+        assert_eq!(vm_low.reasoning_effort_label, "Low");
+
+        let _ = ctrl
+            .handle_command(
+                HudCommand::SubmitText("remember that I use vim keybindings".into()),
+                12,
+            )
+            .unwrap_or_else(|e| panic!("remember meta failed: {e}"));
+        assert_eq!(ctrl.engine_arc().meta_notes(), vec!["I use vim keybindings"]);
+
+        let _ = ctrl
+            .handle_command(HudCommand::SubmitText("forget vim".into()), 13)
+            .unwrap_or_else(|e| panic!("forget meta failed: {e}"));
+        assert!(ctrl.engine_arc().meta_notes().is_empty());
+
+        let vm_unmute = ctrl
+            .handle_command(HudCommand::SubmitText("start talking back".into()), 14)
+            .unwrap_or_else(|e| panic!("unmute meta failed: {e}"));
+        assert!(!vm_unmute.tts_muted);
+    }
 }

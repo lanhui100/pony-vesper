@@ -205,6 +205,8 @@ impl PonyVesperHudView {
                 state_label: "Idle",
                 bar_tone: HudBarTone::Neutral,
                 voice_muted: false,
+                tts_muted: false,
+                reasoning_effort_label: "Normal",
                 voice_status_redacted: "Voice Idle".into(),
                 settings_open: false,
                 partial_preview_redacted: None,
@@ -454,13 +456,25 @@ impl PonyVesperHudView {
         }
 
         let now = now_utc_secs();
+        let mut handled_locally_vm = None;
         let prepared = self.controller.lock().ok().and_then(|mut ctrl| {
+            if let Some(local_res) = ctrl.try_handle_local_voice_or_meta(trimmed, now) {
+                if let Ok(vm) = local_res {
+                    handled_locally_vm = Some(vm);
+                }
+                return None;
+            }
             let engine = ctrl.engine_arc();
             let tts = ctrl.tts_arc();
             ctrl.prepare_text_command(trimmed)
                 .ok()
                 .map(|(cmd, source)| (engine, tts, cmd, source))
         });
+        if let Some(vm) = handled_locally_vm {
+            self.snapshot = vm;
+            cx.notify();
+            return;
+        }
 
         let Some((engine, tts, cmd, source)) = prepared else {
             return;

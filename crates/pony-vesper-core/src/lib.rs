@@ -15,6 +15,7 @@ pub(crate) mod watch;
 
 pub use agent::{
     detect_unsaved_work_dialog, split_terminal_type_and_enter, AgentEngine, AgentProgressEvent,
+    MAX_META_NOTES,
     CoreError, ExecutionOutcome, HudSnapshot, PausedGoal,
     DEFAULT_MAX_MULTISTEP_TURNS, MAX_CONSECUTIVE_STEP_ERRORS, MAX_MULTISTEP_TURNS,
     MAX_TRANSIENT_LLM_RETRIES,
@@ -41,6 +42,7 @@ pub use router::{
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
 pub use shortcuts::{
+    parse_meta_control_command, MetaControlCommand,
     is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, parse_watch_command,
     ParsedWatchIntent, VoiceShortcut, MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
 };
@@ -1332,5 +1334,80 @@ mod tests {
         assert_eq!(paused.state, AgentState::Paused);
         assert!(paused.last_reply.contains("leave"));
         assert!(unsaved_engine.has_paused_goal());
+    }
+
+    #[test]
+    fn v022_item4_meta_controls_and_tab_position_fast_paths() {
+        assert_eq!(
+            parse_meta_control_command("stop talking back"),
+            Some(MetaControlCommand::SetTtsMuted(true))
+        );
+        assert_eq!(
+            parse_meta_control_command("start talking back."),
+            Some(MetaControlCommand::SetTtsMuted(false))
+        );
+        assert_eq!(
+            parse_meta_control_command("lower your effort"),
+            Some(MetaControlCommand::SetReasoningEffort(ReasoningEffort::Low))
+        );
+        assert_eq!(
+            parse_meta_control_command("think harder!"),
+            Some(MetaControlCommand::SetReasoningEffort(ReasoningEffort::High))
+        );
+        assert_eq!(
+            parse_meta_control_command("remember that I prefer dark mode"),
+            Some(MetaControlCommand::RememberFact(
+                "I prefer dark mode".into()
+            ))
+        );
+        assert_eq!(
+            parse_meta_control_command("forget about dark mode"),
+            Some(MetaControlCommand::ForgetFact("dark mode".into()))
+        );
+        assert_eq!(parse_meta_control_command("remember that foo\nbar"), None);
+
+        let router = FastPathRouter::new();
+        let tab2 = router
+            .resolve_final("go to the second tab")
+            .expect("second tab resolves locally");
+        assert!(matches!(
+            tab2.as_slice(),
+            [FastPathCommand::Action(Action::PressKey { key, .. })] if key == "2"
+        ));
+        let last_term_tab = router
+            .resolve_final("open the last terminal tab")
+            .expect("last terminal tab resolves locally");
+        assert!(matches!(
+            last_term_tab.as_slice(),
+            [FastPathCommand::Action(Action::PressKey { key, .. })] if key == "9"
+        ));
+        let switch_app = router
+            .resolve_final("switch back to firefox")
+            .expect("switch back to app resolves locally");
+        assert_eq!(
+            switch_app,
+            vec![FastPathCommand::Action(Action::OpenApp {
+                app_id: "firefox".into()
+            })]
+        );
+        assert_eq!(
+            router.resolve_final("switch back to file:///etc/passwd"),
+            None
+        );
+
+        let engine = AgentEngine::new(
+            Arc::new(SafetyGate::new("s-meta", true, 30)),
+            Arc::new(PrivacyShield::default()),
+            Arc::new(MockPlatformDriver::new()),
+            Arc::new(CostGuard::new(50_000, 1000, None).unwrap()),
+            test_provider_cfg(true, "https://openrouter.ai/api/v1/chat/completions"),
+            Arc::new(MockLlmTransport::new(LlmPlanResponse::default())),
+        );
+        assert!(engine.remember_meta_note("my key is sk-secret12345678901234567890"));
+        let notes = engine.meta_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].contains("sk-secret"));
+        assert_eq!(engine.forget_meta_note("my key"), 1);
+        assert!(engine.meta_notes().is_empty());
     }
 }
