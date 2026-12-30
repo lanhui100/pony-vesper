@@ -8,6 +8,9 @@ use pony_vesper_core::{AnnotationKind, GuideAnnotation};
 use pony_vesper_safety::PrivacyShield;
 
 pub const MAX_OVERLAY_ANNOTATIONS: usize = 100;
+pub const MAX_ANIMATION_FRAMES: usize = 60;
+pub const MIN_FRAME_INTERVAL_MS: u64 = 16;
+pub const MAX_FRAME_INTERVAL_MS: u64 = 2_000;
 
 /// Adaptive black/white ink color (`0x111111` on light backgrounds, `0xFFFFFF` on dark backgrounds)
 /// using Rec. 709 integer relative luminance.
@@ -147,10 +150,88 @@ pub struct OverlayAnnotation {
     pub color_rgb: u32,
 }
 
+/// A single lightweight vector drawing frame for overlay animation playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorFrame {
+    pub kind: AnnotationKind,
+    pub rect: OverlayRect,
+    pub color_rgb: u32,
+    pub label_redacted: String,
+}
+
+/// Bounded pure-vector frame animation sequence rendered on the transparent overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayFrameAnimation {
+    frames: Vec<VectorFrame>,
+    frame_interval_ms: u64,
+    looping: bool,
+    started_at_ms: u64,
+}
+
+impl OverlayFrameAnimation {
+    pub fn new(
+        frames: Vec<(AnnotationKind, OverlayRect, u32, String)>,
+        frame_interval_ms: u64,
+        looping: bool,
+        started_at_ms: u64,
+        privacy: &PrivacyShield,
+    ) -> Self {
+        let clamped_interval = frame_interval_ms.clamp(MIN_FRAME_INTERVAL_MS, MAX_FRAME_INTERVAL_MS);
+        let bounded = frames
+            .into_iter()
+            .take(MAX_ANIMATION_FRAMES)
+            .map(|(kind, rect, color_rgb, label)| VectorFrame {
+                kind,
+                rect,
+                color_rgb,
+                label_redacted: privacy.redact_text(&label),
+            })
+            .collect();
+        Self {
+            frames: bounded,
+            frame_interval_ms: clamped_interval,
+            looping,
+            started_at_ms,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn frame_interval_ms(&self) -> u64 {
+        self.frame_interval_ms
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    pub fn current_frame_index(&self, now_ms: u64) -> Option<usize> {
+        let len = self.frames.len();
+        if len == 0 {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(self.started_at_ms);
+        let step = (elapsed / self.frame_interval_ms) as usize;
+        if self.looping {
+            Some(step % len)
+        } else {
+            Some(step.min(len - 1))
+        }
+    }
+
+    pub fn frame_at(&self, now_ms: u64) -> Option<&VectorFrame> {
+        let idx = self.current_frame_index(now_ms)?;
+        self.frames.get(idx)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct OverlayCanvasModel {
     next_id: u64,
     annotations: Vec<OverlayAnnotation>,
+    active_animation: Option<OverlayFrameAnimation>,
 }
 
 impl OverlayCanvasModel {
@@ -263,6 +344,23 @@ impl OverlayCanvasModel {
 
     pub fn clear(&mut self) {
         self.annotations.clear();
+        self.active_animation = None;
+    }
+
+    pub fn set_frame_animation(&mut self, animation: OverlayFrameAnimation) {
+        if animation.frame_count() == 0 {
+            self.active_animation = None;
+        } else {
+            self.active_animation = Some(animation);
+        }
+    }
+
+    pub fn clear_frame_animation(&mut self) {
+        self.active_animation = None;
+    }
+
+    pub fn active_frame_animation(&self) -> Option<&OverlayFrameAnimation> {
+        self.active_animation.as_ref()
     }
 
     pub fn annotations(&self) -> &[OverlayAnnotation] {

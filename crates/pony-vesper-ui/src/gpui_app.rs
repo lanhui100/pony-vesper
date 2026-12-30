@@ -249,6 +249,9 @@ impl PonyVesperHudView {
                 personal_memory_entries: Vec::new(),
                 active_settings_tab: crate::SettingsTab::ModelAndKeys,
                 cost_by_provider_90d: Vec::new(),
+                mascot_enabled: true,
+                mascot_mood: crate::MascotMood::Sleeping,
+                overlay_animation_frame_count: 0,
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 

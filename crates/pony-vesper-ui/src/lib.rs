@@ -22,11 +22,13 @@ pub mod gpui_app;
 
 pub use hud::{
     ChatEntry, ChatRole, ConfirmationCardModel, DockPosition, HudBarTone, HudCommand, HudPanelMode,
-    HudViewModel, OnboardingStep, SettingsSavedCallback, UiController, UiError, MAX_CHAT_HISTORY,
+    HudViewModel, MascotMood, OnboardingStep, SettingsSavedCallback, UiController, UiError,
+    MAX_CHAT_HISTORY,
 };
 pub use overlay::{
     adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand,
-    OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS,
+    OverlayAnnotation, OverlayCanvasModel, OverlayFrameAnimation, OverlayRect, VectorFrame,
+    MAX_ANIMATION_FRAMES, MAX_FRAME_INTERVAL_MS, MAX_OVERLAY_ANNOTATIONS, MIN_FRAME_INTERVAL_MS,
 };
 pub use settings::{
     MicMode, SettingsTab, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,

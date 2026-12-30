@@ -19,7 +19,10 @@ use pony_vesper_safety::{
 };
 use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
-use crate::overlay::{adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand, OverlayCanvasModel, OverlayRect};
+use crate::overlay::{
+    adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand,
+    OverlayCanvasModel, OverlayFrameAnimation, OverlayRect,
+};
 use crate::settings::{
     MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel,
     DEFAULT_VAD_END_GRACE_MS,
@@ -135,7 +138,50 @@ impl DockPosition {
     }
 }
 
-/// Active presentation mode of the floating HUD.
+/// Expressive Pony status mascot mood derived from live agent & voice state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MascotMood {
+    Listening,
+    Thinking,
+    Working,
+    Asking,
+    #[default]
+    Sleeping,
+}
+
+impl MascotMood {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Listening => "Listening",
+            Self::Thinking => "Thinking",
+            Self::Working => "Working",
+            Self::Asking => "Asking",
+            Self::Sleeping => "Sleeping",
+        }
+    }
+
+    pub fn derive(
+        state: &AgentState,
+        voice_state: VoiceState,
+        has_pending_confirmation: bool,
+        is_running_goal: bool,
+    ) -> Self {
+        if has_pending_confirmation
+            || matches!(state, AgentState::Confirming { .. } | AgentState::Paused)
+        {
+            Self::Asking
+        } else if matches!(state, AgentState::Planning { .. }) {
+            Self::Thinking
+        } else if matches!(state, AgentState::Executing { .. }) || is_running_goal {
+            Self::Working
+        } else if matches!(state, AgentState::Listening) || matches!(voice_state, VoiceState::ActiveListening { .. }) {
+            Self::Listening
+        } else {
+            Self::Sleeping
+        }
+    }
+}
+
 /// Semantic whole-bar tint for peripheral status awareness:
 /// - `Neutral`: idle / listening / working normally
 /// - `Amber`: waiting for human confirmation or paused for user answer
@@ -239,6 +285,12 @@ pub struct HudViewModel {
     pub active_settings_tab: SettingsTab,
     /// 90-day per-provider cost breakdown `(provider, spent_micros, request_count)`.
     pub cost_by_provider_90d: Vec<(String, u64, u64)>,
+    /// Whether the Pony status mascot is visible in the HUD (Settings -> Appearance toggle).
+    pub mascot_enabled: bool,
+    /// Current expressive Pony mascot mood.
+    pub mascot_mood: MascotMood,
+    /// Number of frames in the active lightweight vector overlay animation (`0` if inactive).
+    pub overlay_animation_frame_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +325,7 @@ pub enum HudCommand {
     UndoPersonalMemory,
     ClearPersonalMemory,
     SelectSettingsTab(SettingsTab),
+    SetMascotEnabled(bool),
     CancelWatch,
     ReleasePushToTalk,
     ReloadShortcuts(String),
@@ -305,6 +358,7 @@ pub struct UiController {
     thinking_harder: bool,
     settings_open: bool,
     active_settings_tab: SettingsTab,
+    mascot_enabled: bool,
     panel_mode: HudPanelMode,
     dock_position: DockPosition,
     onboarding_step: OnboardingStep,
@@ -353,6 +407,7 @@ impl UiController {
             thinking_harder: false,
             settings_open: false,
             active_settings_tab: SettingsTab::ModelAndKeys,
+            mascot_enabled: true,
             panel_mode: HudPanelMode::CollapsedPill,
             dock_position: DockPosition::TopCenter,
             onboarding_step: OnboardingStep::Welcome,
@@ -397,6 +452,14 @@ impl UiController {
 
     pub fn overlay_canvas(&self) -> &OverlayCanvasModel {
         &self.overlay_canvas
+    }
+
+    pub fn set_overlay_frame_animation(&mut self, animation: OverlayFrameAnimation) {
+        self.overlay_canvas.set_frame_animation(animation);
+    }
+
+    pub fn clear_overlay_frame_animation(&mut self) {
+        self.overlay_canvas.clear_frame_animation();
     }
 
     /// Starts a `$0` local step-by-step Guide session (navigated via `next`/`back`/`done`)
@@ -1385,6 +1448,10 @@ impl UiController {
                 self.active_settings_tab = tab;
                 self.refresh(now_utc_secs)
             }
+            HudCommand::SetMascotEnabled(enabled) => {
+                self.mascot_enabled = enabled;
+                self.refresh(now_utc_secs)
+            }
             HudCommand::CancelWatch => {
                 self.engine.cancel_watch();
                 self.pending_watch_tts = None;
@@ -1595,6 +1662,8 @@ impl UiController {
             HudBarTone::Neutral
         };
 
+        let has_pending_confirmation = pending_confirmation.is_some();
+        let is_running_goal = self.engine.is_running_goal();
         HudViewModel {
             state_label,
             bar_tone,
@@ -1625,7 +1694,7 @@ impl UiController {
             pending_confirmation,
             step_status: self.step_status.clone(),
             has_paused_goal: self.engine.has_paused_goal(),
-            is_running_goal: self.engine.is_running_goal(),
+            is_running_goal,
             thinking_harder: self.thinking_harder,
             active_annotations: {
                 let mut anns = self.engine.active_annotations();
@@ -1668,6 +1737,17 @@ impl UiController {
                         .collect()
                 })
                 .unwrap_or_default(),
+            mascot_enabled: self.mascot_enabled,
+            mascot_mood: MascotMood::derive(
+                &snap.state,
+                self.voice.state(),
+                has_pending_confirmation,
+                is_running_goal,
+            ),
+            overlay_animation_frame_count: self
+                .overlay_canvas
+                .active_frame_animation()
+                .map_or(0, OverlayFrameAnimation::frame_count),
         }
     }
 }

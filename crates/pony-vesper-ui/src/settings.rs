@@ -1534,4 +1534,140 @@ mod tests {
         assert!(reopened.settings_open);
         assert_eq!(reopened.active_settings_tab, SettingsTab::ModelAndKeys);
     }
+
+    #[test]
+    fn v022_item9_mascot_moods_toggle_and_vector_frame_animation() {
+        use crate::{
+            MascotMood, OverlayFrameAnimation, OverlayRect, MAX_ANIMATION_FRAMES,
+            MAX_FRAME_INTERVAL_MS, MIN_FRAME_INTERVAL_MS,
+        };
+        use pony_vesper_core::{AgentState, AnnotationKind};
+        use pony_vesper_voice::VoiceState;
+
+        assert_eq!(
+            MascotMood::derive(&AgentState::Idle, VoiceState::Sleeping, false, false),
+            MascotMood::Sleeping
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Listening, VoiceState::ActiveListening { last_activity_secs: 1 }, false, false),
+            MascotMood::Listening
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Planning { retries: 0 }, VoiceState::ActiveListening { last_activity_secs: 1 }, false, true),
+            MascotMood::Thinking
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Executing { generation_id: 1 }, VoiceState::ActiveListening { last_activity_secs: 1 }, false, true),
+            MascotMood::Working
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Paused, VoiceState::ActiveListening { last_activity_secs: 1 }, false, false),
+            MascotMood::Asking
+        );
+        assert_eq!(
+            MascotMood::derive(&AgentState::Idle, VoiceState::Sleeping, true, false),
+            MascotMood::Asking
+        );
+
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item9-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy.clone(),
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+
+        let initial = ctrl.refresh(3_000).unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert!(initial.mascot_enabled);
+        assert_eq!(initial.mascot_mood, MascotMood::Sleeping);
+        let disabled = ctrl
+            .handle_command(HudCommand::SetMascotEnabled(false), 3_001)
+            .unwrap_or_else(|e| panic!("disable mascot: {e}"));
+        assert!(!disabled.mascot_enabled);
+
+        let raw_frames: Vec<_> = (0..(MAX_ANIMATION_FRAMES + 10))
+            .map(|i| {
+                (
+                    AnnotationKind::HighlightBox,
+                    OverlayRect {
+                        x: i as i32,
+                        y: 10,
+                        width: 40,
+                        height: 20,
+                    },
+                    0xFFFFFF,
+                    format!("frame {i} sk-1234567890abcdefghijklmnop"),
+                )
+            })
+            .collect();
+        let anim = OverlayFrameAnimation::new(raw_frames, 5, true, 1_000, &privacy);
+        assert_eq!(anim.frame_count(), MAX_ANIMATION_FRAMES);
+        assert_eq!(anim.frame_interval_ms(), MIN_FRAME_INTERVAL_MS);
+        let f0 = anim.frame_at(1_000).unwrap_or_else(|| panic!("expected frame 0"));
+        assert!(!f0.label_redacted.contains("sk-1234567890"));
+        assert_eq!(anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * 2), Some(2));
+        assert_eq!(
+            anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * (MAX_ANIMATION_FRAMES as u64)),
+            Some(0)
+        );
+
+        let oneshot = OverlayFrameAnimation::new(
+            vec![
+                (
+                    AnnotationKind::Arrow,
+                    OverlayRect { x: 0, y: 0, width: 10, height: 10 },
+                    0x111111,
+                    "a".into(),
+                ),
+                (
+                    AnnotationKind::Arrow,
+                    OverlayRect { x: 5, y: 5, width: 10, height: 10 },
+                    0x111111,
+                    "b".into(),
+                ),
+            ],
+            99_999,
+            false,
+            500,
+            &privacy,
+        );
+        assert_eq!(oneshot.frame_interval_ms(), MAX_FRAME_INTERVAL_MS);
+        assert_eq!(oneshot.current_frame_index(500 + MAX_FRAME_INTERVAL_MS * 10), Some(1));
+
+        ctrl.set_overlay_frame_animation(anim);
+        let with_anim = ctrl.refresh(3_002).unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert_eq!(with_anim.overlay_animation_frame_count, MAX_ANIMATION_FRAMES);
+
+        let cleared = ctrl
+            .handle_command(HudCommand::ClearAnnotations, 3_003)
+            .unwrap_or_else(|e| panic!("clear: {e}"));
+        assert_eq!(cleared.overlay_animation_frame_count, 0);
+    }
 }
