@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use pony_vesper_safety::{DiagLevel, DiagnosticsSink, NoopDiagnosticsSink};
 
 pub const SECONDS_PER_DAY: u64 = 86_400;
+/// Retention window for per-provider historical cost ledger.
+pub const LEDGER_RETENTION_DAYS: u64 = 90;
+/// Hard cap on persisted `(utc_day, provider)` rows.
+pub const MAX_HISTORY_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CostError {
@@ -50,10 +54,84 @@ pub struct CostSnapshot {
     pub reserved_micros: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyProviderCost {
+    pub utc_day: u64,
+    pub provider: String,
+    pub spent_micros: u64,
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCostSummary {
+    pub provider: String,
+    pub spent_micros: u64,
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostHistorySummary {
+    pub retention_days: u64,
+    pub total_spent_micros: u64,
+    pub by_provider: Vec<ProviderCostSummary>,
+    pub daily_entries: Vec<DailyProviderCost>,
+}
+
+fn sanitize_provider_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn prune_history(history: &mut Vec<DailyProviderCost>, current_day: u64) {
+    let min_day = current_day.saturating_sub(LEDGER_RETENTION_DAYS.saturating_sub(1));
+    history.retain(|e| e.utc_day >= min_day && e.utc_day <= current_day);
+    if history.len() > MAX_HISTORY_ENTRIES {
+        history.sort_by_key(|e| e.utc_day);
+        let drop_n = history.len().saturating_sub(MAX_HISTORY_ENTRIES);
+        history.drain(0..drop_n);
+    }
+}
+
+fn record_provider_spend(
+    history: &mut Vec<DailyProviderCost>,
+    utc_day: u64,
+    provider: &str,
+    charge_micros: u64,
+    current_day: u64,
+) {
+    let safe_provider = sanitize_provider_label(provider);
+    if let Some(existing) = history
+        .iter_mut()
+        .find(|e| e.utc_day == utc_day && e.provider == safe_provider)
+    {
+        existing.spent_micros = existing.spent_micros.saturating_add(charge_micros);
+        existing.request_count = existing.request_count.saturating_add(1);
+    } else {
+        history.push(DailyProviderCost {
+            utc_day,
+            provider: safe_provider,
+            spent_micros: charge_micros,
+            request_count: 1,
+        });
+    }
+    prune_history(history, current_day.max(utc_day));
+}
+
 struct LedgerState {
     utc_day: u64,
     spent_micros: u64,
     reserved_micros: u64,
+    history: Vec<DailyProviderCost>,
 }
 
 /// Move-only RAII reservation token returned by `CostGuard::reserve`.
@@ -94,7 +172,9 @@ impl Drop for CostReservation {
                 if st.utc_day == self.utc_day {
                     st.reserved_micros = st.reserved_micros.saturating_sub(self.reserved_micros);
                     st.spent_micros = st.spent_micros.saturating_add(self.reserved_micros);
-                    Some((st.utc_day, st.spent_micros))
+                    let day = st.utc_day;
+                    record_provider_spend(&mut st.history, day, "default", self.reserved_micros, day);
+                    Some((st.utc_day, st.spent_micros, st.history.clone()))
                 } else {
                     None
                 }
@@ -107,11 +187,11 @@ impl Drop for CostReservation {
                 None
             };
 
-            if let (Some((utc_day, spent_micros)), Some(ref path)) =
+            if let (Some((utc_day, spent_micros, history)), Some(ref path)) =
                 (to_persist, &self.persist_path)
             {
                 let _io_guard = self.persist_lock.lock();
-                if let Err(err) = save_ledger_atomic(path, utc_day, spent_micros) {
+                if let Err(err) = save_ledger_atomic(path, utc_day, spent_micros, &history) {
                     self.diagnostics.emit(
                         DiagLevel::Error,
                         "pony-vesper-core",
@@ -142,14 +222,17 @@ impl CostGuard {
             utc_day: current_day,
             spent_micros: 0,
             reserved_micros: 0,
+            history: Vec::new(),
         };
 
         if let Some(ref path) = persist_path {
             if path.exists() {
-                let loaded = load_ledger(path)?;
-                if loaded.0 == current_day {
-                    initial.spent_micros = loaded.1;
+                let (loaded_day, loaded_spent, mut loaded_history) = load_ledger(path)?;
+                if loaded_day == current_day {
+                    initial.spent_micros = loaded_spent;
                 }
+                prune_history(&mut loaded_history, current_day);
+                initial.history = loaded_history;
             }
         }
 
@@ -233,27 +316,49 @@ impl CostGuard {
     /// the in-memory ledger lock.
     pub fn reconcile(
         &self,
+        reservation: CostReservation,
+        actual_micros: Option<u64>,
+    ) -> Result<CostSnapshot, CostError> {
+        self.reconcile_for_provider(reservation, "default", actual_micros)
+    }
+
+    /// Settle a reservation and attribute actual spend to `provider_label` in the
+    /// 90-day per-provider cost ledger.
+    pub fn reconcile_for_provider(
+        &self,
         mut reservation: CostReservation,
+        provider_label: &str,
         actual_micros: Option<u64>,
     ) -> Result<CostSnapshot, CostError> {
         reservation.settled = true;
-        let snap = {
+        let (snap, history_snapshot) = {
             let mut st = self.state.lock().map_err(|_| CostError::LockPoisoned)?;
             let charge = actual_micros.unwrap_or(reservation.reserved_micros);
+            let cur_day = st.utc_day;
 
-            if st.utc_day == reservation.utc_day {
+            if cur_day == reservation.utc_day {
                 st.reserved_micros = st
                     .reserved_micros
                     .saturating_sub(reservation.reserved_micros);
                 st.spent_micros = st.spent_micros.saturating_add(charge);
             }
+            record_provider_spend(
+                &mut st.history,
+                reservation.utc_day,
+                provider_label,
+                charge,
+                cur_day,
+            );
 
-            CostSnapshot {
-                utc_day: st.utc_day,
-                daily_limit_micros: self.daily_limit_micros(),
-                spent_micros: st.spent_micros,
-                reserved_micros: st.reserved_micros,
-            }
+            (
+                CostSnapshot {
+                    utc_day: st.utc_day,
+                    daily_limit_micros: self.daily_limit_micros(),
+                    spent_micros: st.spent_micros,
+                    reserved_micros: st.reserved_micros,
+                },
+                st.history.clone(),
+            )
         };
 
         if let Some(ref path) = self.persist_path {
@@ -261,10 +366,47 @@ impl CostGuard {
                 .persist_lock
                 .lock()
                 .map_err(|_| CostError::LockPoisoned)?;
-            save_ledger_atomic(path, snap.utc_day, snap.spent_micros)?;
+            save_ledger_atomic(path, snap.utc_day, snap.spent_micros, &history_snapshot)?;
         }
 
         Ok(snap)
+    }
+
+    /// Returns the pruned 90-day cost ledger and per-provider totals sorted by spend descending.
+    pub fn history_summary(&self, now_utc_secs: u64) -> Result<CostHistorySummary, CostError> {
+        let current_day = now_utc_secs / SECONDS_PER_DAY;
+        let mut st = self.state.lock().map_err(|_| CostError::LockPoisoned)?;
+        prune_history(&mut st.history, current_day);
+
+        let mut by_provider_map: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut total_spent_micros = 0u64;
+        for row in &st.history {
+            total_spent_micros = total_spent_micros.saturating_add(row.spent_micros);
+            let agg = by_provider_map.entry(row.provider.clone()).or_insert((0, 0));
+            agg.0 = agg.0.saturating_add(row.spent_micros);
+            agg.1 = agg.1.saturating_add(row.request_count);
+        }
+        let mut by_provider: Vec<ProviderCostSummary> = by_provider_map
+            .into_iter()
+            .map(|(provider, (spent_micros, request_count))| ProviderCostSummary {
+                provider,
+                spent_micros,
+                request_count,
+            })
+            .collect();
+        by_provider.sort_by(|a, b| {
+            b.spent_micros
+                .cmp(&a.spent_micros)
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+
+        Ok(CostHistorySummary {
+            retention_days: LEDGER_RETENTION_DAYS,
+            total_spent_micros,
+            by_provider,
+            daily_entries: st.history.clone(),
+        })
     }
 
     /// Cancel an unused reservation (when request failed before leaving the machine).
@@ -296,9 +438,13 @@ impl CostGuard {
     }
 }
 
-fn load_ledger(path: &Path) -> Result<(u64, u64), CostError> {
+fn load_ledger(path: &Path) -> Result<(u64, u64, Vec<DailyProviderCost>), CostError> {
     let text = fs::read_to_string(path).map_err(|e| CostError::PersistenceError(e.to_string()))?;
-    let mut parts = text.trim().split(':');
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines
+        .next()
+        .ok_or_else(|| CostError::PersistenceError("empty cost ledger".into()))?;
+    let mut parts = first.split(':');
     let day = parts
         .next()
         .and_then(|s| s.parse::<u64>().ok())
@@ -307,10 +453,35 @@ fn load_ledger(path: &Path) -> Result<(u64, u64), CostError> {
         .next()
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| CostError::PersistenceError("malformed spent_micros".into()))?;
-    Ok((day, spent))
+
+    let mut history = Vec::new();
+    for line in lines.take(MAX_HISTORY_ENTRIES) {
+        if let Some(rest) = line.strip_prefix("h:") {
+            let mut hp = rest.split(':');
+            if let (Some(h_day), Some(h_prov), Some(h_spent), Some(h_cnt)) = (
+                hp.next().and_then(|s| s.parse::<u64>().ok()),
+                hp.next(),
+                hp.next().and_then(|s| s.parse::<u64>().ok()),
+                hp.next().and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                history.push(DailyProviderCost {
+                    utc_day: h_day,
+                    provider: sanitize_provider_label(h_prov),
+                    spent_micros: h_spent,
+                    request_count: h_cnt,
+                });
+            }
+        }
+    }
+    Ok((day, spent, history))
 }
 
-fn save_ledger_atomic(path: &Path, utc_day: u64, spent_micros: u64) -> Result<(), CostError> {
+fn save_ledger_atomic(
+    path: &Path,
+    utc_day: u64,
+    spent_micros: u64,
+    history: &[DailyProviderCost],
+) -> Result<(), CostError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| CostError::PersistenceError(e.to_string()))?;
     }
@@ -344,8 +515,16 @@ fn save_ledger_atomic(path: &Path, utc_day: u64, spent_micros: u64) -> Result<()
         }
     }
 
+    let mut payload = format!("{utc_day}:{spent_micros}\n");
+    for row in history.iter().take(MAX_HISTORY_ENTRIES) {
+        let prov = sanitize_provider_label(&row.provider);
+        payload.push_str(&format!(
+            "h:{}:{}:{}:{}\n",
+            row.utc_day, prov, row.spent_micros, row.request_count
+        ));
+    }
     if let Err(e) = file
-        .write_all(format!("{utc_day}:{spent_micros}\n").as_bytes())
+        .write_all(payload.as_bytes())
         .and_then(|()| file.sync_all())
     {
         drop(file);

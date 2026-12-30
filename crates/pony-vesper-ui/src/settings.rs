@@ -12,6 +12,51 @@ pub const MIN_VAD_END_GRACE_MS: u32 = 600;
 pub const MAX_VAD_END_GRACE_MS: u32 = 2_500;
 pub const DEFAULT_VAD_END_GRACE_MS: u32 = 1_200;
 
+/// Settings sections ordered by setup/daily-use priority, always opening at `Model & Keys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    ModelAndKeys,
+    Voice,
+    SafetyAndPrivacy,
+    MemoryAndSkills,
+    CostLedger,
+    Appearance,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 6] = [
+        Self::ModelAndKeys,
+        Self::Voice,
+        Self::SafetyAndPrivacy,
+        Self::MemoryAndSkills,
+        Self::CostLedger,
+        Self::Appearance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ModelAndKeys => "Model & Keys",
+            Self::Voice => "Voice",
+            Self::SafetyAndPrivacy => "Safety & Privacy",
+            Self::MemoryAndSkills => "Memory & Skills",
+            Self::CostLedger => "Cost Ledger",
+            Self::Appearance => "Appearance",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::ModelAndKeys => 0,
+            Self::Voice => 1,
+            Self::SafetyAndPrivacy => 2,
+            Self::MemoryAndSkills => 3,
+            Self::CostLedger => 4,
+            Self::Appearance => 5,
+        }
+    }
+}
+
 /// Microphone activation mode for hands-free vs push-to-talk operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MicMode {
@@ -1429,5 +1474,64 @@ mod tests {
             .handle_command(HudCommand::SubmitText("start talking back".into()), 14)
             .unwrap_or_else(|e| panic!("unmute meta failed: {e}"));
         assert!(!vm_unmute.tts_muted);
+    }
+
+    #[test]
+    fn open_settings_resets_active_tab_to_model_and_keys() {
+        let platform = Arc::new(MockPlatformDriver::new());
+        let gate = Arc::new(SafetyGate::new("v022-item7-ui", true, 30));
+        let privacy = Arc::new(PrivacyShield::default());
+        let cost = Arc::new(
+            CostGuard::new(5_000_000, 1_000, None).unwrap_or_else(|e| panic!("cost: {e:?}")),
+        );
+        let llm = Arc::new(MockLlmTransport::new(LlmPlanResponse {
+            assistant_reply: "ok".into(),
+            ..Default::default()
+        }));
+        let engine = Arc::new(AgentEngine::new(
+            gate,
+            privacy,
+            platform,
+            cost,
+            ProviderConfig {
+                kind: LlmProviderKind::OpenRouter,
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                api_key: Redacted::new("sk-or-secret".into()),
+                prompt_caching: true,
+                zero_data_retention: true,
+                max_tokens: 1024,
+            },
+            llm,
+        ));
+        let mut ctrl = UiController::new(
+            engine,
+            VoiceController::new(VoiceConfig::default()),
+            Arc::new(MockTts::default()),
+            Arc::new(MockOverlayWindow::new(true)),
+            Arc::new(MockTrayAdapter::new(true)),
+        )
+        .unwrap_or_else(|e| panic!("ui: {e}"));
+        let opened = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_050)
+            .unwrap_or_else(|e| panic!("open settings failed: {e}"));
+        assert!(opened.settings_open);
+        assert_eq!(opened.active_settings_tab, SettingsTab::ModelAndKeys);
+
+        let moved = ctrl
+            .handle_command(HudCommand::SelectSettingsTab(SettingsTab::CostLedger), 2_051)
+            .unwrap_or_else(|e| panic!("select tab failed: {e}"));
+        assert_eq!(moved.active_settings_tab, SettingsTab::CostLedger);
+
+        let closed = ctrl
+            .handle_command(HudCommand::CloseSettings, 2_052)
+            .unwrap_or_else(|e| panic!("close settings failed: {e}"));
+        assert!(!closed.settings_open);
+
+        let reopened = ctrl
+            .handle_command(HudCommand::OpenSettings, 2_053)
+            .unwrap_or_else(|e| panic!("reopen settings failed: {e}"));
+        assert!(reopened.settings_open);
+        assert_eq!(reopened.active_settings_tab, SettingsTab::ModelAndKeys);
     }
 }

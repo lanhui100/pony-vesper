@@ -29,6 +29,6 @@ pub use overlay::{
     OverlayAnnotation, OverlayCanvasModel, OverlayRect, MAX_OVERLAY_ANNOTATIONS,
 };
 pub use settings::{
-    MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
+    MicMode, SettingsTab, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
     MAX_VAD_END_GRACE_MS, MIN_VAD_END_GRACE_MS,
 };

@@ -22,7 +22,10 @@ pub use agent::{
     DEFAULT_MAX_MULTISTEP_TURNS, MAX_CONSECUTIVE_STEP_ERRORS, MAX_MULTISTEP_TURNS,
     MAX_TRANSIENT_LLM_RETRIES,
 };
-pub use cost::{CostError, CostGuard, CostReservation, CostSnapshot};
+pub use cost::{
+    CostError, CostGuard, CostHistorySummary, CostReservation, CostSnapshot, DailyProviderCost,
+    ProviderCostSummary, LEDGER_RETENTION_DAYS,
+};
 pub use http_transport::{
     encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
     parse_structured_plan_response_strict,
@@ -1533,5 +1536,46 @@ mod tests {
         let wire = encode_wire_request(&cfg, &req).expect("wire encodes");
         assert!(wire.body_json.contains("preferred editor is Zed"));
         assert!(!wire.body_json.contains("sk-secret"));
+    }
+
+    #[test]
+    fn v022_item7_90_day_per_provider_cost_ledger_and_retention() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pony_vesper_item7_ledger_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let ledger_path = tmp_dir.join("ledger.txt");
+        let _ = std::fs::remove_file(&ledger_path);
+
+        let day1 = 100 * 86_400;
+        let guard = CostGuard::new(500_000, day1, Some(ledger_path.clone())).expect("guard");
+        let r1 = guard.reserve(10_000, day1).expect("r1");
+        guard
+            .reconcile_for_provider(r1, "openrouter", Some(4_500))
+            .expect("reconcile openrouter");
+        let r2 = guard.reserve(10_000, day1).expect("r2");
+        guard
+            .reconcile_for_provider(r2, "anthropic", Some(9_000))
+            .expect("reconcile anthropic");
+
+        // Reload from disk on day 100 + 89 (still within 90-day window)
+        let day89 = (100 + 89) * 86_400;
+        let reloaded = CostGuard::new(500_000, day89, Some(ledger_path.clone())).expect("reload");
+        let hist89 = reloaded.history_summary(day89).expect("hist89");
+        assert_eq!(hist89.retention_days, 90);
+        assert_eq!(hist89.total_spent_micros, 13_500);
+        assert_eq!(hist89.by_provider.len(), 2);
+        // Sorted descending by spend: anthropic (9000) before openrouter (4500)
+        assert_eq!(hist89.by_provider[0].provider, "anthropic");
+        assert_eq!(hist89.by_provider[1].provider, "openrouter");
+
+        // On day 100 + 90 (outside 90-day window), day 100 rows are pruned
+        let day90 = (100 + 90) * 86_400;
+        let hist90 = reloaded.history_summary(day90).expect("hist90");
+        assert_eq!(hist90.total_spent_micros, 0);
+        assert!(hist90.by_provider.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

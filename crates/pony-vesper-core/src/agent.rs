@@ -601,6 +601,13 @@ impl AgentEngine {
         }
     }
 
+    pub fn cost_history_summary(
+        &self,
+        now_utc_secs: u64,
+    ) -> Result<crate::cost::CostHistorySummary, CoreError> {
+        self.cost.history_summary(now_utc_secs).map_err(CoreError::Cost)
+    }
+
     pub fn save_last_as_skill(
         &self,
         raw_name: &str,
@@ -1517,7 +1524,17 @@ impl AgentEngine {
                     return Err(CoreError::Llm(safe_err));
                 }
             };
-            if let Err(e) = self.cost.reconcile(reservation, resp.actual_cost_micros) {
+            let provider_label = match active_cfg.kind {
+                crate::llm::LlmProviderKind::Anthropic => "anthropic",
+                crate::llm::LlmProviderKind::OpenAi => "openai",
+                crate::llm::LlmProviderKind::OpenRouter => "openrouter",
+                crate::llm::LlmProviderKind::CustomOpenAiCompatible => "customopenaicompatible",
+            };
+            if let Err(e) = self.cost.reconcile_for_provider(
+                reservation,
+                provider_label,
+                resp.actual_cost_micros,
+            ) {
                 let reason = self.privacy.redact_text(&e.to_string());
                 self.transition_on_plan_failure(reason.clone());
                 on_progress(AgentProgressEvent::Failed { reason });

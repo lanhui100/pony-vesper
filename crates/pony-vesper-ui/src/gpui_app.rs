@@ -247,6 +247,8 @@ impl PonyVesperHudView {
                 pending_skill_suggestion_redacted: None,
                 personal_memory_enabled: false,
                 personal_memory_entries: Vec::new(),
+                active_settings_tab: crate::SettingsTab::ModelAndKeys,
+                cost_by_provider_90d: Vec::new(),
             });
         let settings_form = SettingsForm::from_view_model(&snapshot.settings);
 

@@ -21,7 +21,8 @@ use pony_vesper_voice::{TtsEngine, VoiceAction, VoiceController, VoiceState};
 
 use crate::overlay::{adaptive_contrast_rgb, parse_guide_voice_command, GuideSession, GuideVoiceCommand, OverlayCanvasModel, OverlayRect};
 use crate::settings::{
-    MicMode, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
+    MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel,
+    DEFAULT_VAD_END_GRACE_MS,
 };
 
 const DEFAULT_HUD_ESTIMATED_COST_MICROS: u64 = 50_000;
@@ -234,6 +235,10 @@ pub struct HudViewModel {
     pub personal_memory_enabled: bool,
     /// Visible list of `(id, redacted_text)` personal memory entries.
     pub personal_memory_entries: Vec<(u64, String)>,
+    /// Active Settings section (always opens at `SettingsTab::ModelAndKeys`).
+    pub active_settings_tab: SettingsTab,
+    /// 90-day per-provider cost breakdown `(provider, spent_micros, request_count)`.
+    pub cost_by_provider_90d: Vec<(String, u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +272,7 @@ pub enum HudCommand {
     DeletePersonalMemory(u64),
     UndoPersonalMemory,
     ClearPersonalMemory,
+    SelectSettingsTab(SettingsTab),
     CancelWatch,
     ReleasePushToTalk,
     ReloadShortcuts(String),
@@ -298,6 +304,7 @@ pub struct UiController {
     step_status: String,
     thinking_harder: bool,
     settings_open: bool,
+    active_settings_tab: SettingsTab,
     panel_mode: HudPanelMode,
     dock_position: DockPosition,
     onboarding_step: OnboardingStep,
@@ -345,6 +352,7 @@ impl UiController {
             step_status: String::new(),
             thinking_harder: false,
             settings_open: false,
+            active_settings_tab: SettingsTab::ModelAndKeys,
             panel_mode: HudPanelMode::CollapsedPill,
             dock_position: DockPosition::TopCenter,
             onboarding_step: OnboardingStep::Welcome,
@@ -1208,6 +1216,7 @@ impl UiController {
             }
             HudCommand::OpenSettings => {
                 self.settings_open = true;
+                self.active_settings_tab = SettingsTab::ModelAndKeys;
                 self.panel_mode = HudPanelMode::Settings;
                 self.refresh(now_utc_secs)
             }
@@ -1370,6 +1379,10 @@ impl UiController {
             HudCommand::ClearPersonalMemory => {
                 self.engine.clear_personal_memory();
                 self.step_status = "Cleared all personal memories".to_string();
+                self.refresh(now_utc_secs)
+            }
+            HudCommand::SelectSettingsTab(tab) => {
+                self.active_settings_tab = tab;
                 self.refresh(now_utc_secs)
             }
             HudCommand::CancelWatch => {
@@ -1644,6 +1657,17 @@ impl UiController {
                 .into_iter()
                 .map(|e| (e.id, e.text_redacted))
                 .collect(),
+            active_settings_tab: self.active_settings_tab,
+            cost_by_provider_90d: self
+                .engine
+                .cost_history_summary(now_utc_secs)
+                .map(|h| {
+                    h.by_provider
+                        .into_iter()
+                        .map(|p| (p.provider, p.spent_micros, p.request_count))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
