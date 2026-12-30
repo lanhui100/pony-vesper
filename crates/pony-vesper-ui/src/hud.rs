@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pony_vesper_core::{
-    AgentEngine, AgentProgressEvent, AgentState, AnnotationKind, CoreError, GuideAnnotation,
-    parse_meta_control_command, parse_skill_voice_command, HudSnapshot, LlmProviderKind,
+    parse_meta_control_command, parse_skill_voice_command, AgentEngine, AgentProgressEvent,
+    AgentState, AnnotationKind, CoreError, GuideAnnotation, HudSnapshot, LlmProviderKind,
     MetaControlCommand, ReasoningEffort, SkillVoiceCommand,
 };
 use pony_vesper_platform::{
@@ -24,8 +24,7 @@ use crate::overlay::{
     OverlayCanvasModel, OverlayFrameAnimation, OverlayRect,
 };
 use crate::settings::{
-    MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel,
-    DEFAULT_VAD_END_GRACE_MS,
+    MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
 };
 
 const DEFAULT_HUD_ESTIMATED_COST_MICROS: u64 = 50_000;
@@ -174,7 +173,9 @@ impl MascotMood {
             Self::Thinking
         } else if matches!(state, AgentState::Executing { .. }) || is_running_goal {
             Self::Working
-        } else if matches!(state, AgentState::Listening) || matches!(voice_state, VoiceState::ActiveListening { .. }) {
+        } else if matches!(state, AgentState::Listening)
+            || matches!(voice_state, VoiceState::ActiveListening { .. })
+        {
             Self::Listening
         } else {
             Self::Sleeping
@@ -516,7 +517,11 @@ impl UiController {
                     format!("Reasoning effort set to {label} ($0).")
                 }
                 MetaControlCommand::RememberFact(fact) => {
-                    if self.engine.remember_utterance_at(&fact, now_utc_secs).is_ok() {
+                    if self
+                        .engine
+                        .remember_utterance_at(&fact, now_utc_secs)
+                        .is_ok()
+                    {
                         let safe = self.redact_text(&fact);
                         format!("Remembered ($0): {safe}")
                     } else {
@@ -758,7 +763,10 @@ impl UiController {
         self.heard_line_redacted.clear();
         match self.voice.on_final_transcript(raw_final, now_utc_secs) {
             VoiceAction::DispatchCommand { command, source } => {
-                if self.try_handle_local_voice_or_meta(&command, now_utc_secs).is_some() {
+                if self
+                    .try_handle_local_voice_or_meta(&command, now_utc_secs)
+                    .is_some()
+                {
                     return None;
                 }
                 self.last_error_active = false;
@@ -1065,7 +1073,9 @@ impl UiController {
             .iter()
             .map(|a| InkCommand {
                 kind: match a.kind {
-                    AnnotationKind::HighlightBox | AnnotationKind::Label => InkShapeKind::HighlightRect,
+                    AnnotationKind::HighlightBox | AnnotationKind::Label => {
+                        InkShapeKind::HighlightRect
+                    }
                     AnnotationKind::Circle => InkShapeKind::Circle,
                     AnnotationKind::Arrow => InkShapeKind::Arrow,
                 },
@@ -1652,10 +1662,14 @@ impl UiController {
             }
         });
 
-        let bar_tone = if matches!(snap.state, AgentState::Failed { .. }) || self.last_error_active {
+        let bar_tone = if matches!(snap.state, AgentState::Failed { .. }) || self.last_error_active
+        {
             HudBarTone::Red
         } else if pending_confirmation.is_some()
-            || matches!(snap.state, AgentState::Confirming { .. } | AgentState::Paused)
+            || matches!(
+                snap.state,
+                AgentState::Confirming { .. } | AgentState::Paused
+            )
         {
             HudBarTone::Amber
         } else {

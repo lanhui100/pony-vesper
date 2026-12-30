@@ -323,23 +323,77 @@ fn resolve_tab_position_action(raw_lower: &str) -> Option<Action> {
         });
     }
 
-    let digit = if lower.contains("first") || lower.contains("1st") || lower.contains("第一") || lower.contains("第1") || lower.ends_with("tab 1") || lower == "tab 1" {
+    let digit = if lower.contains("first")
+        || lower.contains("1st")
+        || lower.contains("第一")
+        || lower.contains("第1")
+        || lower.ends_with("tab 1")
+        || lower == "tab 1"
+    {
         Some("1")
-    } else if lower.contains("second") || lower.contains("2nd") || lower.contains("第二") || lower.contains("第2") || lower.ends_with("tab 2") || lower == "tab 2" {
+    } else if lower.contains("second")
+        || lower.contains("2nd")
+        || lower.contains("第二")
+        || lower.contains("第2")
+        || lower.ends_with("tab 2")
+        || lower == "tab 2"
+    {
         Some("2")
-    } else if lower.contains("third") || lower.contains("3rd") || lower.contains("第三") || lower.contains("第3") || lower.ends_with("tab 3") || lower == "tab 3" {
+    } else if lower.contains("third")
+        || lower.contains("3rd")
+        || lower.contains("第三")
+        || lower.contains("第3")
+        || lower.ends_with("tab 3")
+        || lower == "tab 3"
+    {
         Some("3")
-    } else if lower.contains("fourth") || lower.contains("4th") || lower.contains("第四") || lower.contains("第4") || lower.ends_with("tab 4") || lower == "tab 4" {
+    } else if lower.contains("fourth")
+        || lower.contains("4th")
+        || lower.contains("第四")
+        || lower.contains("第4")
+        || lower.ends_with("tab 4")
+        || lower == "tab 4"
+    {
         Some("4")
-    } else if lower.contains("fifth") || lower.contains("5th") || lower.contains("第五") || lower.contains("第5") || lower.ends_with("tab 5") || lower == "tab 5" {
+    } else if lower.contains("fifth")
+        || lower.contains("5th")
+        || lower.contains("第五")
+        || lower.contains("第5")
+        || lower.ends_with("tab 5")
+        || lower == "tab 5"
+    {
         Some("5")
-    } else if lower.contains("sixth") || lower.contains("6th") || lower.contains("第六") || lower.contains("第6") || lower.ends_with("tab 6") || lower == "tab 6" {
+    } else if lower.contains("sixth")
+        || lower.contains("6th")
+        || lower.contains("第六")
+        || lower.contains("第6")
+        || lower.ends_with("tab 6")
+        || lower == "tab 6"
+    {
         Some("6")
-    } else if lower.contains("seventh") || lower.contains("7th") || lower.contains("第七") || lower.contains("第7") || lower.ends_with("tab 7") || lower == "tab 7" {
+    } else if lower.contains("seventh")
+        || lower.contains("7th")
+        || lower.contains("第七")
+        || lower.contains("第7")
+        || lower.ends_with("tab 7")
+        || lower == "tab 7"
+    {
         Some("7")
-    } else if lower.contains("eighth") || lower.contains("8th") || lower.contains("第八") || lower.contains("第8") || lower.ends_with("tab 8") || lower == "tab 8" {
+    } else if lower.contains("eighth")
+        || lower.contains("8th")
+        || lower.contains("第八")
+        || lower.contains("第8")
+        || lower.ends_with("tab 8")
+        || lower == "tab 8"
+    {
         Some("8")
-    } else if lower.contains("ninth") || lower.contains("9th") || lower.contains("第九") || lower.contains("第9") || lower.ends_with("tab 9") || lower == "tab 9" {
+    } else if lower.contains("ninth")
+        || lower.contains("9th")
+        || lower.contains("第九")
+        || lower.contains("第9")
+        || lower.ends_with("tab 9")
+        || lower == "tab 9"
+    {
         Some("9")
     } else {
         None
@@ -367,7 +421,11 @@ fn resolve_switch_back_app_action(raw_lower: &str) -> Option<Action> {
         "切换到 ",
     ] {
         if let Some(rest) = lower.strip_prefix(prefix) {
-            let app_id = rest.trim().strip_prefix("the ").unwrap_or(rest.trim()).trim();
+            let app_id = rest
+                .trim()
+                .strip_prefix("the ")
+                .unwrap_or(rest.trim())
+                .trim();
             if !app_id.is_empty()
                 && app_id.len() <= 64
                 && !app_id.contains("tab")

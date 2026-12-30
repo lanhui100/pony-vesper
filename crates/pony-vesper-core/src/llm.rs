@@ -160,7 +160,9 @@ impl LlmPlanResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmError {
-    ZdrEndpointRejected { endpoint: String },
+    ZdrEndpointRejected {
+        endpoint: String,
+    },
     EmptyApiKey,
     Transport(String),
     /// A single proposed step or response payload was malformed/unparseable;

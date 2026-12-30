@@ -369,9 +369,7 @@ impl SafetyGate {
                         || key.eq_ignore_ascii_case("return")
                         || key.eq_ignore_ascii_case("numpadenter")
                         || key.eq_ignore_ascii_case("kp_enter"))
-                        && !modifiers
-                            .iter()
-                            .any(|m| m.eq_ignore_ascii_case("shift")) =>
+                        && !modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift")) =>
                 {
                     return RiskLevel::HighRisk;
                 }
@@ -381,7 +379,10 @@ impl SafetyGate {
                 Action::Click { .. }
                     if ctx.element_label.as_deref().is_some_and(|lbl| {
                         let l = lbl.to_ascii_lowercase();
-                        l.contains("send") || l.contains("reply") || l.contains("发送") || l.contains("回复")
+                        l.contains("send")
+                            || l.contains("reply")
+                            || l.contains("发送")
+                            || l.contains("回复")
                     }) =>
                 {
                     return RiskLevel::HighRisk;

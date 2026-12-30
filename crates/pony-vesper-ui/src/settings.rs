@@ -1290,7 +1290,9 @@ mod tests {
             reason: "upstream error".into(),
         });
         assert_eq!(
-            ctrl.refresh(1001).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            ctrl.refresh(1001)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
             crate::HudBarTone::Red
         );
         let vm_cleared = ctrl
@@ -1308,14 +1310,18 @@ mod tests {
             1002,
         );
         assert_eq!(
-            ctrl.refresh(1002).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            ctrl.refresh(1002)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
             crate::HudBarTone::Amber
         );
         let _ = ctrl
             .handle_command(HudCommand::RejectConfirmation, 1002)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            ctrl.refresh(1002).unwrap_or_else(|e| panic!("{e}")).bar_tone,
+            ctrl.refresh(1002)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .bar_tone,
             crate::HudBarTone::Neutral
         );
 
@@ -1340,7 +1346,14 @@ mod tests {
         assert_eq!(ctrl.overlay_canvas().annotations().len(), 1);
 
         let _ = ctrl
-            .handle_command(HudCommand::MoveAnnotation { id, dx: 25, dy: -10 }, 1003)
+            .handle_command(
+                HudCommand::MoveAnnotation {
+                    id,
+                    dx: 25,
+                    dy: -10,
+                },
+                1003,
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.x, 125);
         assert_eq!(ctrl.overlay_canvas().annotations()[0].rect.y, 190);
@@ -1463,7 +1476,10 @@ mod tests {
                 12,
             )
             .unwrap_or_else(|e| panic!("remember meta failed: {e}"));
-        assert_eq!(ctrl.engine_arc().meta_notes(), vec!["I use vim keybindings"]);
+        assert_eq!(
+            ctrl.engine_arc().meta_notes(),
+            vec!["I use vim keybindings"]
+        );
 
         let _ = ctrl
             .handle_command(HudCommand::SubmitText("forget vim".into()), 13)
@@ -1519,7 +1535,10 @@ mod tests {
         assert_eq!(opened.active_settings_tab, SettingsTab::ModelAndKeys);
 
         let moved = ctrl
-            .handle_command(HudCommand::SelectSettingsTab(SettingsTab::CostLedger), 2_051)
+            .handle_command(
+                HudCommand::SelectSettingsTab(SettingsTab::CostLedger),
+                2_051,
+            )
             .unwrap_or_else(|e| panic!("select tab failed: {e}"));
         assert_eq!(moved.active_settings_tab, SettingsTab::CostLedger);
 
@@ -1549,19 +1568,47 @@ mod tests {
             MascotMood::Sleeping
         );
         assert_eq!(
-            MascotMood::derive(&AgentState::Listening, VoiceState::ActiveListening { last_activity_secs: 1 }, false, false),
+            MascotMood::derive(
+                &AgentState::Listening,
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                false
+            ),
             MascotMood::Listening
         );
         assert_eq!(
-            MascotMood::derive(&AgentState::Planning { retries: 0 }, VoiceState::ActiveListening { last_activity_secs: 1 }, false, true),
+            MascotMood::derive(
+                &AgentState::Planning { retries: 0 },
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                true
+            ),
             MascotMood::Thinking
         );
         assert_eq!(
-            MascotMood::derive(&AgentState::Executing { generation_id: 1 }, VoiceState::ActiveListening { last_activity_secs: 1 }, false, true),
+            MascotMood::derive(
+                &AgentState::Executing { generation_id: 1 },
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                true
+            ),
             MascotMood::Working
         );
         assert_eq!(
-            MascotMood::derive(&AgentState::Paused, VoiceState::ActiveListening { last_activity_secs: 1 }, false, false),
+            MascotMood::derive(
+                &AgentState::Paused,
+                VoiceState::ActiveListening {
+                    last_activity_secs: 1
+                },
+                false,
+                false
+            ),
             MascotMood::Asking
         );
         assert_eq!(
@@ -1604,7 +1651,9 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("ui: {e}"));
 
-        let initial = ctrl.refresh(3_000).unwrap_or_else(|e| panic!("refresh: {e}"));
+        let initial = ctrl
+            .refresh(3_000)
+            .unwrap_or_else(|e| panic!("refresh: {e}"));
         assert!(initial.mascot_enabled);
         assert_eq!(initial.mascot_mood, MascotMood::Sleeping);
         let disabled = ctrl
@@ -1630,9 +1679,14 @@ mod tests {
         let anim = OverlayFrameAnimation::new(raw_frames, 5, true, 1_000, &privacy);
         assert_eq!(anim.frame_count(), MAX_ANIMATION_FRAMES);
         assert_eq!(anim.frame_interval_ms(), MIN_FRAME_INTERVAL_MS);
-        let f0 = anim.frame_at(1_000).unwrap_or_else(|| panic!("expected frame 0"));
+        let f0 = anim
+            .frame_at(1_000)
+            .unwrap_or_else(|| panic!("expected frame 0"));
         assert!(!f0.label_redacted.contains("sk-1234567890"));
-        assert_eq!(anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * 2), Some(2));
+        assert_eq!(
+            anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * 2),
+            Some(2)
+        );
         assert_eq!(
             anim.current_frame_index(1_000 + MIN_FRAME_INTERVAL_MS * (MAX_ANIMATION_FRAMES as u64)),
             Some(0)
@@ -1642,13 +1696,23 @@ mod tests {
             vec![
                 (
                     AnnotationKind::Arrow,
-                    OverlayRect { x: 0, y: 0, width: 10, height: 10 },
+                    OverlayRect {
+                        x: 0,
+                        y: 0,
+                        width: 10,
+                        height: 10,
+                    },
                     0x111111,
                     "a".into(),
                 ),
                 (
                     AnnotationKind::Arrow,
-                    OverlayRect { x: 5, y: 5, width: 10, height: 10 },
+                    OverlayRect {
+                        x: 5,
+                        y: 5,
+                        width: 10,
+                        height: 10,
+                    },
                     0x111111,
                     "b".into(),
                 ),
@@ -1659,11 +1723,19 @@ mod tests {
             &privacy,
         );
         assert_eq!(oneshot.frame_interval_ms(), MAX_FRAME_INTERVAL_MS);
-        assert_eq!(oneshot.current_frame_index(500 + MAX_FRAME_INTERVAL_MS * 10), Some(1));
+        assert_eq!(
+            oneshot.current_frame_index(500 + MAX_FRAME_INTERVAL_MS * 10),
+            Some(1)
+        );
 
         ctrl.set_overlay_frame_animation(anim);
-        let with_anim = ctrl.refresh(3_002).unwrap_or_else(|e| panic!("refresh: {e}"));
-        assert_eq!(with_anim.overlay_animation_frame_count, MAX_ANIMATION_FRAMES);
+        let with_anim = ctrl
+            .refresh(3_002)
+            .unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert_eq!(
+            with_anim.overlay_animation_frame_count,
+            MAX_ANIMATION_FRAMES
+        );
 
         let cleared = ctrl
             .handle_command(HudCommand::ClearAnnotations, 3_003)

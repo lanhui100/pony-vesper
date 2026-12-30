@@ -17,8 +17,8 @@ use crate::json::{parse_json, JsonValue};
 use crate::llm::{
     allows_empty_api_key, is_loopback_endpoint, is_zdr_allowed_endpoint,
     strip_url_query_and_fragment, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest,
-    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig, ReasoningEffort, MAX_ANNOTATIONS_PER_TURN,
-    MAX_BATCH_ACTIONS,
+    LlmPlanResponse, LlmProviderKind, LlmTransport, ProviderConfig, ReasoningEffort,
+    MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS,
 };
 use crate::vision::EncodedVisionFrame;
 
@@ -699,7 +699,9 @@ pub fn parse_structured_plan_response_strict(
             .get("actions")
             .and_then(JsonValue::as_array)
             .map(|a| a.len())
-            .unwrap_or_else(|| usize::from(obj.get("action").is_some_and(|v| v.as_object().is_some())));
+            .unwrap_or_else(|| {
+                usize::from(obj.get("action").is_some_and(|v| v.as_object().is_some()))
+            });
         let parsed = parse_structured_plan_response(raw_reply, vision, privacy);
         if raw_action_count > 0 && parsed.proposed_actions.is_empty() {
             return Err(LlmError::MalformedStep(
@@ -710,7 +712,9 @@ pub fn parse_structured_plan_response_strict(
     }
 
     let trimmed = raw_reply.trim();
-    if (trimmed.contains("{\"") || trimmed.contains("\"actions\"") || trimmed.contains("\"action\""))
+    if (trimmed.contains("{\"")
+        || trimmed.contains("\"actions\"")
+        || trimmed.contains("\"action\""))
         && (trimmed.contains('{') || trimmed.contains("```json"))
     {
         return Err(LlmError::MalformedStep(

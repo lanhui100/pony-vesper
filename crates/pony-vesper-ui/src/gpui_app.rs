@@ -15,7 +15,8 @@ use gpui::{
 use pony_vesper_safety::{Redacted, ShutdownToken};
 
 use crate::hud::{
-    ChatRole, DockPosition, HudBarTone, HudCommand, HudPanelMode, HudViewModel, OnboardingStep, UiController,
+    ChatRole, DockPosition, HudBarTone, HudCommand, HudPanelMode, HudViewModel, OnboardingStep,
+    UiController,
 };
 use crate::settings::{MicMode, SettingsDraft, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS};
 

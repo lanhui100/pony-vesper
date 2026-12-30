@@ -47,7 +47,10 @@ pub fn type_text_pacing_for_process(process_path: &str) -> (usize, u64) {
         .to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
     if matches!(stem, "conhost" | "cmd" | "powershell") {
-        (LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK, LEGACY_CONSOLE_CHUNK_DELAY_MS)
+        (
+            LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+            LEGACY_CONSOLE_CHUNK_DELAY_MS,
+        )
     } else {
         (TYPE_TEXT_MAX_UTF16_CHUNK, DEFAULT_TYPE_TEXT_CHUNK_DELAY_MS)
     }
@@ -2348,15 +2351,26 @@ mod tests {
     fn legacy_console_uses_tighter_sendinput_chunk_and_pacing() {
         assert_eq!(
             type_text_pacing_for_process(r"C:\Windows\System32\conhost.exe"),
-            (LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK, LEGACY_CONSOLE_CHUNK_DELAY_MS)
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
         );
         assert_eq!(
             type_text_pacing_for_process(r"C:\Windows\System32\cmd.exe"),
-            (LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK, LEGACY_CONSOLE_CHUNK_DELAY_MS)
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
         );
         assert_eq!(
-            type_text_pacing_for_process(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-            (LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK, LEGACY_CONSOLE_CHUNK_DELAY_MS)
+            type_text_pacing_for_process(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            ),
+            (
+                LEGACY_CONSOLE_TYPE_TEXT_MAX_UTF16_CHUNK,
+                LEGACY_CONSOLE_CHUNK_DELAY_MS
+            )
         );
         assert_eq!(
             type_text_pacing_for_process(r"C:\Program Files\WindowsApps\wt.exe"),

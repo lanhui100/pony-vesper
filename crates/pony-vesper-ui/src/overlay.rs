@@ -15,8 +15,8 @@ pub const MAX_FRAME_INTERVAL_MS: u64 = 2_000;
 /// Adaptive black/white ink color (`0x111111` on light backgrounds, `0xFFFFFF` on dark backgrounds)
 /// using Rec. 709 integer relative luminance.
 pub fn adaptive_contrast_rgb(bg_r: u8, bg_g: u8, bg_b: u8) -> u32 {
-    let luma = (2126u32 * u32::from(bg_r) + 7152u32 * u32::from(bg_g) + 722u32 * u32::from(bg_b))
-        / 10_000;
+    let luma =
+        (2126u32 * u32::from(bg_r) + 7152u32 * u32::from(bg_g) + 722u32 * u32::from(bg_b)) / 10_000;
     if luma >= 140 {
         0x111111
     } else {
@@ -48,9 +48,8 @@ pub fn parse_guide_voice_command(raw: &str) -> Option<GuideVoiceCommand> {
         "back" | "previous" | "previous step" | "go back" | "上一步" | "上一个" | "返回上一步" => {
             Some(GuideVoiceCommand::Back)
         }
-        "done" | "finish guide" | "stop guide" | "exit guide" | "完成" | "结束引导" | "退出引导" => {
-            Some(GuideVoiceCommand::Done)
-        }
+        "done" | "finish guide" | "stop guide" | "exit guide" | "完成" | "结束引导"
+        | "退出引导" => Some(GuideVoiceCommand::Done),
         "clear drawings"
         | "clear the drawings"
         | "clear annotations"
@@ -176,7 +175,8 @@ impl OverlayFrameAnimation {
         started_at_ms: u64,
         privacy: &PrivacyShield,
     ) -> Self {
-        let clamped_interval = frame_interval_ms.clamp(MIN_FRAME_INTERVAL_MS, MAX_FRAME_INTERVAL_MS);
+        let clamped_interval =
+            frame_interval_ms.clamp(MIN_FRAME_INTERVAL_MS, MAX_FRAME_INTERVAL_MS);
         let bounded = frames
             .into_iter()
             .take(MAX_ANIMATION_FRAMES)
@@ -256,7 +256,13 @@ impl OverlayCanvasModel {
         color_rgb: u32,
         privacy: &PrivacyShield,
     ) -> u64 {
-        self.push_persistent_with_kind(AnnotationKind::HighlightBox, rect, label, color_rgb, privacy)
+        self.push_persistent_with_kind(
+            AnnotationKind::HighlightBox,
+            rect,
+            label,
+            color_rgb,
+            privacy,
+        )
     }
 
     pub fn push_persistent_with_kind(

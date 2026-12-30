@@ -30,36 +30,35 @@ pub use cost::{
 };
 pub use http_transport::{
     encode_wire_request, parse_assistant_reply_text, parse_structured_plan_response,
-    parse_structured_plan_response_strict,
-    post_json_with_transient_retry, validate_http_response, HttpLlmTransport, HttpTransportConfig,
-    RawHttpExecutor, WireHttpRequest, WireHttpResponse,
+    parse_structured_plan_response_strict, post_json_with_transient_retry, validate_http_response,
+    HttpLlmTransport, HttpTransportConfig, RawHttpExecutor, WireHttpRequest, WireHttpResponse,
 };
 pub use json::{parse_json, JsonError, JsonValue, MAX_FRAME_BYTES, MAX_JSON_DEPTH};
 pub use llm::{
     allows_empty_api_key, build_multimodal_plan_request, build_plan_request, is_loopback_endpoint,
-    is_transient_transport_error, is_zdr_allowed_endpoint, is_zdr_verified_endpoint, truncate_utf8_safe, AnnotationKind,
-    GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse, LlmProviderKind, LlmTransport,
-    MockLlmTransport, ProviderConfig, ReasoningEffort, StepHistoryEntry, ZdrRoutingPolicy,
-    MAX_ANNOTATIONS_PER_TURN,
-    MAX_BATCH_ACTIONS, MAX_STEP_HISTORY_ENTRIES,
+    is_transient_transport_error, is_zdr_allowed_endpoint, is_zdr_verified_endpoint,
+    truncate_utf8_safe, AnnotationKind, GuideAnnotation, LlmError, LlmPlanRequest, LlmPlanResponse,
+    LlmProviderKind, LlmTransport, MockLlmTransport, ProviderConfig, ReasoningEffort,
+    StepHistoryEntry, ZdrRoutingPolicy, MAX_ANNOTATIONS_PER_TURN, MAX_BATCH_ACTIONS,
+    MAX_STEP_HISTORY_ENTRIES,
+};
+pub use memory::{
+    MemoryEntry, MemoryOrigin, PersonalMemoryStore, MAX_MEMORY_TEXT_BYTES, MAX_MEMORY_UNDO,
+    MAX_PERSONAL_MEMORIES,
 };
 pub use router::{
     FastPathCommand, FastPathPreview, FastPathRouter, UndoEntry, UndoError, UndoStack,
     MAX_UNDO_ENTRIES,
 };
 pub use secrets::{FileSecretStore, MemorySecretStore, SecretError, SecretKeyId, SecretStore};
-pub use memory::{
-    MemoryEntry, MemoryOrigin, PersonalMemoryStore, MAX_MEMORY_TEXT_BYTES, MAX_MEMORY_UNDO,
-    MAX_PERSONAL_MEMORIES,
+pub use shortcuts::{
+    is_deictic_closeup_query, is_watch_command, parse_meta_control_command,
+    parse_shortcuts_markdown, parse_watch_command, MetaControlCommand, ParsedWatchIntent,
+    VoiceShortcut, MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
 };
 pub use skills::{
     parse_skill_voice_command, SavedSkill, SkillStore, SkillSuggestion, SkillVoiceCommand,
     MAX_SAVED_SKILLS, MAX_SKILL_ACTIONS, MAX_TRACKED_TASK_PATTERNS, SKILL_SUGGEST_THRESHOLD,
-};
-pub use shortcuts::{
-    parse_meta_control_command, MetaControlCommand,
-    is_deictic_closeup_query, is_watch_command, parse_shortcuts_markdown, parse_watch_command,
-    ParsedWatchIntent, VoiceShortcut, MAX_SHORTCUTS, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_LINE_BYTES,
 };
 pub use state_machine::{transition, AgentEvent, AgentState, TransitionError, MAX_TOCTOU_RETRIES};
 pub use update::{
@@ -1069,12 +1068,13 @@ mod tests {
                         rgba[idx + 3] = 255;
                     }
                 }
-                self.driver.set_raw_screenshot(pony_vesper_safety::ScreenshotBuffer {
-                    width: 64,
-                    height: 64,
-                    rgba,
-                    sensitive_regions: vec![],
-                });
+                self.driver
+                    .set_raw_screenshot(pony_vesper_safety::ScreenshotBuffer {
+                        width: 64,
+                        height: 64,
+                        rgba,
+                        sensitive_regions: vec![],
+                    });
                 Ok(LlmPlanResponse {
                     proposed_actions: vec![Action::Scroll {
                         delta_x: 0,
@@ -1134,7 +1134,9 @@ mod tests {
 
         // 3) Non-transient transport errors (401, ZDR redirect) MUST NOT retry
         assert!(!is_transient_transport_error("HTTP 401 unauthorized"));
-        assert!(!is_transient_transport_error("HTTP redirect (302) blocked by ZDR"));
+        assert!(!is_transient_transport_error(
+            "HTTP redirect (302) blocked by ZDR"
+        ));
         assert!(is_transient_transport_error("upstream 504 gateway timeout"));
 
         struct PermanentFailTransport {
@@ -1168,7 +1170,9 @@ mod tests {
         }
         impl LlmTransport for KillOnMalformedTransport {
             fn plan(&self, _req: &LlmPlanRequest) -> Result<LlmPlanResponse, LlmError> {
-                let _ = self.driver.handle_observed_input(pony_vesper_platform::ObservedInputEvent::DoubleEscape { tag: None });
+                let _ = self.driver.handle_observed_input(
+                    pony_vesper_platform::ObservedInputEvent::DoubleEscape { tag: None },
+                );
                 Err(LlmError::MalformedStep("bad json".into()))
             }
         }
@@ -1181,14 +1185,20 @@ mod tests {
             cfg,
             Arc::new(KillOnMalformedTransport { driver: drv }),
         );
-        let res = kill_engine.run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {});
+        let res =
+            kill_engine.run_multistep_goal("test", TriggerSource::TextUi, 1000, 3, 100, |_| {});
         assert!(matches!(res, Err(CoreError::InterruptedDuringPlanning)));
-        assert_eq!(kill_engine.snapshot(1000).unwrap().state, AgentState::Interrupted);
+        assert_eq!(
+            kill_engine.snapshot(1000).unwrap().state,
+            AgentState::Interrupted
+        );
     }
 
     #[test]
     fn v022_item3_drm_pauses_capture_human_msg_confirms_terminal_splits_enter_and_unsaved_pauses() {
-        use pony_vesper_safety::{is_human_messaging_target, GateDecision, RiskLevel, TargetContext};
+        use pony_vesper_safety::{
+            is_human_messaging_target, GateDecision, RiskLevel, TargetContext,
+        };
 
         // 1) DRM protected media pauses screen capture without failing the task
         let shield = PrivacyShield::default();
@@ -1251,7 +1261,14 @@ mod tests {
             Arc::new(AssertNoVisionTransport),
         );
         let snap = drm_engine
-            .run_multistep_goal("pause movie", TriggerSource::VoiceFinal, 1000, 2, 50, |_| {})
+            .run_multistep_goal(
+                "pause movie",
+                TriggerSource::VoiceFinal,
+                1000,
+                2,
+                50,
+                |_| {},
+            )
             .expect("drm task succeeds without screenshot");
         assert_eq!(snap.last_reply, "Video kept playing safely");
 
@@ -1367,7 +1384,9 @@ mod tests {
         );
         assert_eq!(
             parse_meta_control_command("think harder!"),
-            Some(MetaControlCommand::SetReasoningEffort(ReasoningEffort::High))
+            Some(MetaControlCommand::SetReasoningEffort(
+                ReasoningEffort::High
+            ))
         );
         assert_eq!(
             parse_meta_control_command("remember that I prefer dark mode"),
@@ -1490,7 +1509,14 @@ mod tests {
 
         let before_count = driver.executed_action_kinds().len();
         let _ = engine
-            .run_multistep_goal("run skill build check", TriggerSource::VoiceFinal, 1011, 2, 50, |_| {})
+            .run_multistep_goal(
+                "run skill build check",
+                TriggerSource::VoiceFinal,
+                1011,
+                2,
+                50,
+                |_| {},
+            )
             .expect("skill playback succeeds");
         assert_eq!(driver.executed_action_kinds().len(), before_count + 1);
 
@@ -1542,10 +1568,8 @@ mod tests {
 
     #[test]
     fn v022_item7_90_day_per_provider_cost_ledger_and_retention() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "pony_vesper_item7_ledger_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pony_vesper_item7_ledger_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let ledger_path = tmp_dir.join("ledger.txt");
         let _ = std::fs::remove_file(&ledger_path);
@@ -1613,15 +1637,18 @@ mod tests {
             ],
             untrusted_source: true,
         };
-        let spec = detect_date_field_spec(&tree)
-            .unwrap_or_else(|| panic!("expected date field spec"));
+        let spec =
+            detect_date_field_spec(&tree).unwrap_or_else(|| panic!("expected date field spec"));
         assert_eq!(spec.order, DateInputOrder::MonthDayYear);
         assert_eq!(spec.placeholder, "mm/dd/yyyy");
 
         // ISO input converts cleanly to MM / DD / YYYY segments
         let segs = normalize_date_segments_for_spec("2026-12-30", &spec)
             .unwrap_or_else(|| panic!("expected valid ISO date segments"));
-        assert_eq!(segs, ["12".to_string(), "30".to_string(), "2026".to_string()]);
+        assert_eq!(
+            segs,
+            ["12".to_string(), "30".to_string(), "2026".to_string()]
+        );
 
         // Leap year validation: 2024-02-29 valid, 2026-02-29 rejected
         assert!(normalize_date_segments_for_spec("2024-02-29", &spec).is_some());
@@ -1632,8 +1659,12 @@ mod tests {
         // Expands matching TypeText into 3 sequential segment actions, leaving non-date text untouched
         let expanded = expand_segmented_date_type_actions(
             vec![
-                Action::TypeText { text: "2026-12-30".into() },
-                Action::TypeText { text: "hello world".into() },
+                Action::TypeText {
+                    text: "2026-12-30".into(),
+                },
+                Action::TypeText {
+                    text: "hello world".into(),
+                },
             ],
             Some(&spec),
         );
@@ -1642,8 +1673,12 @@ mod tests {
             vec![
                 Action::TypeText { text: "12".into() },
                 Action::TypeText { text: "30".into() },
-                Action::TypeText { text: "2026".into() },
-                Action::TypeText { text: "hello world".into() },
+                Action::TypeText {
+                    text: "2026".into()
+                },
+                Action::TypeText {
+                    text: "hello world".into()
+                },
             ]
         );
 
@@ -1662,16 +1697,26 @@ mod tests {
 
     #[test]
     fn v022_item8_windows_legacy_console_long_text_hardening() {
-        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\conhost.exe"));
-        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\cmd.exe"));
-        assert!(is_windows_legacy_console_process(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
-        assert!(!is_windows_legacy_console_process(r"C:\Program Files\WindowsApps\wt.exe"));
+        assert!(is_windows_legacy_console_process(
+            r"C:\Windows\System32\conhost.exe"
+        ));
+        assert!(is_windows_legacy_console_process(
+            r"C:\Windows\System32\cmd.exe"
+        ));
+        assert!(is_windows_legacy_console_process(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(!is_windows_legacy_console_process(
+            r"C:\Program Files\WindowsApps\wt.exe"
+        ));
         assert!(!is_windows_legacy_console_process("/usr/bin/alacritty"));
 
         // 70-char text with multibyte Unicode must split into 32 + 32 + 6 without panicking
         let long_text = format!("{}你好世界12", "a".repeat(64));
         let hardened = harden_legacy_console_long_text(
-            vec![Action::TypeText { text: long_text.clone() }],
+            vec![Action::TypeText {
+                text: long_text.clone(),
+            }],
             true,
         );
         assert_eq!(hardened.len(), 3);
@@ -1688,7 +1733,9 @@ mod tests {
 
         // Non-legacy console leaves text unchunked
         let untouched = harden_legacy_console_long_text(
-            vec![Action::TypeText { text: long_text.clone() }],
+            vec![Action::TypeText {
+                text: long_text.clone(),
+            }],
             false,
         );
         assert_eq!(untouched.len(), 1);

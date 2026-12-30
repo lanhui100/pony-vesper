@@ -173,7 +173,13 @@ impl Drop for CostReservation {
                     st.reserved_micros = st.reserved_micros.saturating_sub(self.reserved_micros);
                     st.spent_micros = st.spent_micros.saturating_add(self.reserved_micros);
                     let day = st.utc_day;
-                    record_provider_spend(&mut st.history, day, "default", self.reserved_micros, day);
+                    record_provider_spend(
+                        &mut st.history,
+                        day,
+                        "default",
+                        self.reserved_micros,
+                        day,
+                    );
                     Some((st.utc_day, st.spent_micros, st.history.clone()))
                 } else {
                     None
@@ -383,17 +389,21 @@ impl CostGuard {
         let mut total_spent_micros = 0u64;
         for row in &st.history {
             total_spent_micros = total_spent_micros.saturating_add(row.spent_micros);
-            let agg = by_provider_map.entry(row.provider.clone()).or_insert((0, 0));
+            let agg = by_provider_map
+                .entry(row.provider.clone())
+                .or_insert((0, 0));
             agg.0 = agg.0.saturating_add(row.spent_micros);
             agg.1 = agg.1.saturating_add(row.request_count);
         }
         let mut by_provider: Vec<ProviderCostSummary> = by_provider_map
             .into_iter()
-            .map(|(provider, (spent_micros, request_count))| ProviderCostSummary {
-                provider,
-                spent_micros,
-                request_count,
-            })
+            .map(
+                |(provider, (spent_micros, request_count))| ProviderCostSummary {
+                    provider,
+                    spent_micros,
+                    request_count,
+                },
+            )
             .collect();
         by_provider.sort_by(|a, b| {
             b.spent_micros

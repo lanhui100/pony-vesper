@@ -31,6 +31,6 @@ pub use overlay::{
     MAX_ANIMATION_FRAMES, MAX_FRAME_INTERVAL_MS, MAX_OVERLAY_ANNOTATIONS, MIN_FRAME_INTERVAL_MS,
 };
 pub use settings::{
-    MicMode, SettingsTab, SettingsDraft, SettingsError, SettingsViewModel, DEFAULT_VAD_END_GRACE_MS,
-    MAX_VAD_END_GRACE_MS, MIN_VAD_END_GRACE_MS,
+    MicMode, SettingsDraft, SettingsError, SettingsTab, SettingsViewModel,
+    DEFAULT_VAD_END_GRACE_MS, MAX_VAD_END_GRACE_MS, MIN_VAD_END_GRACE_MS,
 };

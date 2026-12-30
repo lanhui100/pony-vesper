@@ -120,7 +120,10 @@ pub fn is_windows_legacy_console_process(process_path: &str) -> bool {
 
 /// Splits long `TypeText` actions into bounded UTF-8-safe chunks when targeting Windows legacy
 /// consoles so every chunk is individually gated and paced without dropping characters.
-pub fn harden_legacy_console_long_text(actions: Vec<Action>, is_legacy_console: bool) -> Vec<Action> {
+pub fn harden_legacy_console_long_text(
+    actions: Vec<Action>,
+    is_legacy_console: bool,
+) -> Vec<Action> {
     if !is_legacy_console {
         return actions;
     }
@@ -257,7 +260,11 @@ pub fn normalize_date_segments_for_spec(text: &str, spec: &DateFieldSpec) -> Opt
         return None;
     };
     let parts: Vec<&str> = trimmed.split(sep).collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let (year, month, day) = if parts[0].len() == 4 && parts[1].len() <= 2 && parts[2].len() <= 2 {
@@ -330,7 +337,10 @@ pub fn verify_date_field_placeholder_replaced(
         if match_date_placeholder(&lbl_lower).is_some() {
             return false;
         }
-        if expected_segments.iter().all(|seg| node.label.contains(seg.as_str())) {
+        if expected_segments
+            .iter()
+            .all(|seg| node.label.contains(seg.as_str()))
+        {
             found_expected = true;
         }
     }
@@ -841,7 +851,9 @@ impl AgentEngine {
         &self,
         now_utc_secs: u64,
     ) -> Result<crate::cost::CostHistorySummary, CoreError> {
-        self.cost.history_summary(now_utc_secs).map_err(CoreError::Cost)
+        self.cost
+            .history_summary(now_utc_secs)
+            .map_err(CoreError::Cost)
     }
 
     pub fn save_last_as_skill(
@@ -1398,7 +1410,9 @@ impl AgentEngine {
             // Unsaved-work dialog detection: pause and ask user ("leave" or "stay") unless
             // this step received an explicit leave/stay steering answer or top-level single-line goal.
             let user_answered_unsaved = steering_answered_unsaved
-                || (step_idx == 0 && !active_goal.contains('\n') && is_unsaved_answer(&active_goal));
+                || (step_idx == 0
+                    && !active_goal.contains('\n')
+                    && is_unsaved_answer(&active_goal));
             if !user_answered_unsaved {
                 if let Some(_unsaved_hint) =
                     detect_unsaved_work_dialog(&ui_tree, &ui_tree.context.window_title)
@@ -1432,7 +1446,9 @@ impl AgentEngine {
                                     goal: active_goal,
                                     source,
                                     step_history,
-                                    remaining_steps: max_steps.saturating_sub(step_idx as u8).max(1),
+                                    remaining_steps: max_steps
+                                        .saturating_sub(step_idx as u8)
+                                        .max(1),
                                     last_dhash,
                                     estimated_cost_per_step,
                                     reason: pause_reason.clone(),
@@ -1469,102 +1485,107 @@ impl AgentEngine {
                 None
             } else {
                 match self.platform.capture_screenshot(&self.privacy, None) {
-                Ok(buf) => {
-                    let pre_dhash = crate::vision::compute_frame_dhash(&buf).ok();
-                    let changed = pre_dhash
-                        .map(|dh| screen_changed(last_dhash, dh, DEFAULT_SCREEN_CHANGE_THRESHOLD))
-                        .unwrap_or(true);
-                    last_screen_changed = changed;
-                    if let Some(dh) = pre_dhash {
-                        last_dhash = Some(dh);
-                    }
-
-                    if step_idx > 0 && !changed && !is_deictic {
-                        consecutive_no_change_steps = consecutive_no_change_steps.saturating_add(1);
-                        on_progress(AgentProgressEvent::VisionCaptured {
-                            step: step_idx + 1,
-                            width: 0,
-                            height: 0,
-                            png_bytes: 0,
-                            screen_changed: false,
-                        });
-                        if consecutive_no_change_steps >= 3 {
-                            let pause_reason =
-                                "No screen change after 3 consecutive steps".to_string();
-                            {
-                                let mut inner =
-                                    self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
-                                if let Ok(next) = transition(&inner.state, AgentEvent::HumanPause) {
-                                    inner.state = next;
-                                    inner.last_reply = pause_reason.clone();
-                                    inner.paused_goal = Some(PausedGoal {
-                                        goal: active_goal,
-                                        source,
-                                        step_history,
-                                        remaining_steps: remaining.max(1),
-                                        last_dhash,
-                                        estimated_cost_per_step,
-                                        reason: pause_reason.clone(),
-                                    });
-                                }
-                            }
-                            on_progress(AgentProgressEvent::Paused {
-                                reason: pause_reason,
-                                step: step_idx + 1,
-                            });
-                            return self.snapshot(now_utc_secs);
+                    Ok(buf) => {
+                        let pre_dhash = crate::vision::compute_frame_dhash(&buf).ok();
+                        let changed = pre_dhash
+                            .map(|dh| {
+                                screen_changed(last_dhash, dh, DEFAULT_SCREEN_CHANGE_THRESHOLD)
+                            })
+                            .unwrap_or(true);
+                        last_screen_changed = changed;
+                        if let Some(dh) = pre_dhash {
+                            last_dhash = Some(dh);
                         }
-                        if consecutive_no_change_steps == 2
-                            && step_history
-                                .last()
-                                .is_none_or(|e| e.action_summary != "VERIFY")
-                        {
-                            step_history.push(StepHistoryEntry {
+
+                        if step_idx > 0 && !changed && !is_deictic {
+                            consecutive_no_change_steps =
+                                consecutive_no_change_steps.saturating_add(1);
+                            on_progress(AgentProgressEvent::VisionCaptured {
+                                step: step_idx + 1,
+                                width: 0,
+                                height: 0,
+                                png_bytes: 0,
+                                screen_changed: false,
+                            });
+                            if consecutive_no_change_steps >= 3 {
+                                let pause_reason =
+                                    "No screen change after 3 consecutive steps".to_string();
+                                {
+                                    let mut inner =
+                                        self.inner.lock().map_err(|_| CoreError::LockPoisoned)?;
+                                    if let Ok(next) =
+                                        transition(&inner.state, AgentEvent::HumanPause)
+                                    {
+                                        inner.state = next;
+                                        inner.last_reply = pause_reason.clone();
+                                        inner.paused_goal = Some(PausedGoal {
+                                            goal: active_goal,
+                                            source,
+                                            step_history,
+                                            remaining_steps: remaining.max(1),
+                                            last_dhash,
+                                            estimated_cost_per_step,
+                                            reason: pause_reason.clone(),
+                                        });
+                                    }
+                                }
+                                on_progress(AgentProgressEvent::Paused {
+                                    reason: pause_reason,
+                                    step: step_idx + 1,
+                                });
+                                return self.snapshot(now_utc_secs);
+                            }
+                            if consecutive_no_change_steps == 2
+                                && step_history
+                                    .last()
+                                    .is_none_or(|e| e.action_summary != "VERIFY")
+                            {
+                                step_history.push(StepHistoryEntry {
                                 step_index: step_idx,
                                 action_summary: "VERIFY".to_string(),
                                 outcome: "Screen unchanged for 2 consecutive steps; verify target or ask user before retrying"
                                     .to_string(),
                                 screen_changed: false,
                             });
-                        }
-                        None
-                    } else {
-                        consecutive_no_change_steps = 0;
-                        let encoded = if is_deictic {
-                            let (cx, cy) = match cursor_pos {
-                                Some((x, y)) if buf.width > 0 && buf.height > 0 => {
-                                    let max_x = i32::try_from(buf.width.saturating_sub(1))
-                                        .unwrap_or(i32::MAX);
-                                    let max_y = i32::try_from(buf.height.saturating_sub(1))
-                                        .unwrap_or(i32::MAX);
-                                    (x.clamp(0, max_x) as u32, y.clamp(0, max_y) as u32)
-                                }
-                                _ => (buf.width / 2, buf.height / 2),
-                            };
-                            crate::vision::encode_closeup_for_llm(&buf, cx, cy, 640, 480)
-                        } else {
-                            encode_screenshot_for_llm(&buf, res_mode, cursor_pos)
-                        };
-                        match encoded {
-                            Ok(frame) => {
-                                last_dhash = Some(frame.dhash);
-                                on_progress(AgentProgressEvent::VisionCaptured {
-                                    step: step_idx + 1,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    png_bytes: frame.png_bytes,
-                                    screen_changed: changed,
-                                });
-                                Some(frame)
                             }
-                            Err(_) => None,
+                            None
+                        } else {
+                            consecutive_no_change_steps = 0;
+                            let encoded = if is_deictic {
+                                let (cx, cy) = match cursor_pos {
+                                    Some((x, y)) if buf.width > 0 && buf.height > 0 => {
+                                        let max_x = i32::try_from(buf.width.saturating_sub(1))
+                                            .unwrap_or(i32::MAX);
+                                        let max_y = i32::try_from(buf.height.saturating_sub(1))
+                                            .unwrap_or(i32::MAX);
+                                        (x.clamp(0, max_x) as u32, y.clamp(0, max_y) as u32)
+                                    }
+                                    _ => (buf.width / 2, buf.height / 2),
+                                };
+                                crate::vision::encode_closeup_for_llm(&buf, cx, cy, 640, 480)
+                            } else {
+                                encode_screenshot_for_llm(&buf, res_mode, cursor_pos)
+                            };
+                            match encoded {
+                                Ok(frame) => {
+                                    last_dhash = Some(frame.dhash);
+                                    on_progress(AgentProgressEvent::VisionCaptured {
+                                        step: step_idx + 1,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        png_bytes: frame.png_bytes,
+                                        screen_changed: changed,
+                                    });
+                                    Some(frame)
+                                }
+                                Err(_) => None,
+                            }
                         }
                     }
-                }
-                Err(PlatformError::PrivacyBlocked(pe)) => {
-                    return Err(CoreError::Platform(PlatformError::PrivacyBlocked(pe)));
-                }
-                Err(_) => None,
+                    Err(PlatformError::PrivacyBlocked(pe)) => {
+                        return Err(CoreError::Platform(PlatformError::PrivacyBlocked(pe)));
+                    }
+                    Err(_) => None,
                 }
             };
 
